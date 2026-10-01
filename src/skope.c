@@ -227,6 +227,8 @@ typedef struct {
   double  last_connect_attempt;
   uint64_t last_write_frame;
   uint64_t last_generation;
+  char status_text[SKRED_SCOPE_EVENT_TEXT_MAX];
+  uint64_t last_event_sequence;
 
   // buffers
   float  *scratch;
@@ -603,10 +605,12 @@ static const char *text_mode_name(text_mode_t mode) {
 }
 
 static int skope_try_connect(skope_t *s) {
-  if (scope_ipc_reader_open(&s->reader, s->name) != 0) return 0;
+  if (scope_ipc_reader_open(&s->reader, s->name) != 0) { printf("Failed to open reader!\n"); return 0; } else { printf("Reader opened successfully!\n"); }
   s->connected     = 1;
   s->last_write_frame = shm_load64(&s->reader.header->write_frame);
   s->last_generation  = s->reader.header->generation;
+  s->status_text[0] = '\0';
+  s->last_event_sequence = s->reader.header->event_sequence;
   skope_ensure_sample_capacity(s, s->reader.header->capacity_frames);
   return 1;
 }
@@ -743,6 +747,16 @@ static int skope_poll(skope_t *s) {
   s->last_write_frame = wf;
 
   uint32_t capacity = s->reader.header->capacity_frames;
+
+  if (s->connected && s->reader.header) {
+    skred_scope_event_t events[4];
+    int event_count = scope_ipc_reader_latest_events(&s->reader, &s->last_event_sequence, events, 4);
+    if (event_count > 0) {
+      strncpy(s->status_text, events[event_count - 1].text, SKRED_SCOPE_EVENT_TEXT_MAX);
+      s->status_text[SKRED_SCOPE_EVENT_TEXT_MAX - 1] = '\0';
+      s->needs_redraw = 1;
+    }
+  }
   if (!skope_ensure_sample_capacity(s, capacity)) return 0;
 
   uint32_t available = wf < capacity ? (uint32_t)wf : capacity;
@@ -1921,9 +1935,13 @@ static void skope_draw_hud(skope_t *s, float hud_y, float hud_h) {
       uint32_t cap  = s->reader.header->capacity_frames;
       uint64_t wf   = shm_load64(&s->reader.header->write_frame);
       char l1[128];
-      snprintf(l1, sizeof(l1), "SRC:%.12s %uHz BUF%.1fs FRM%" PRIu64,
-               s->reader.name, rate,
-               (double)cap / (rate ? rate : 1), wf);
+      if (s->status_text[0]) {
+        snprintf(l1, sizeof(l1), "MSG: %s", s->status_text);
+      } else {
+        snprintf(l1, sizeof(l1), "SRC:%.12s %uHz BUF%.1fs FRM%" PRIu64,
+                 s->reader.name, rate,
+                 (double)cap / (rate ? rate : 1), wf);
+      }
       tek_text(l1, pad, y, fh, TH(s, p31_mid));
     } else {
       char l1[80];

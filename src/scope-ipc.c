@@ -138,7 +138,7 @@ static size_t scope_mapping_bytes(uint32_t capacity_frames,
     return 0;
   }
   return sizeof(skred_scope_header_t) +
-    (size_t)capacity_frames * channels * sizeof(float);
+    (size_t)capacity_frames * channels * sizeof(float) + (size_t)SKRED_SCOPE_EVENT_CAPACITY * sizeof(skred_scope_event_t);
 }
 
 static void scope_ipc_track_metadata_defaults(void) {
@@ -459,6 +459,14 @@ int scope_ipc_reader_open(skred_scope_reader_t *reader, const char *name) {
   }
   reader->header = mapping;
 #endif
+
+  if (reader->header->magic != SKRED_SCOPE_MAGIC) printf("debug: magic mismatch\n");
+  if (reader->header->version != SKRED_SCOPE_VERSION) printf("debug: version mismatch %d != %d\n", reader->header->version, SKRED_SCOPE_VERSION);
+  if (reader->header->header_bytes != sizeof(*reader->header)) printf("debug: header_bytes mismatch %d != %d\n", reader->header->header_bytes, (int)sizeof(*reader->header));
+  if (reader->header->channel_count != SKRED_SCOPE_CHANNELS) printf("debug: channel_count mismatch\n");
+  if (reader->header->track_count != SKRED_SCOPE_TRACK_COUNT) printf("debug: track_count mismatch\n");
+  if (reader->header->track_name_bytes != SKRED_SCOPE_TRACK_NAME_MAX) printf("debug: track_name_bytes mismatch\n");
+  if (scope_mapping_bytes(reader->header->capacity_frames, reader->header->channel_count) != reader->mapping_bytes) printf("debug: mapping_bytes mismatch %d != %d\n", (int)scope_mapping_bytes(reader->header->capacity_frames, reader->header->channel_count), (int)reader->mapping_bytes);
   if (reader->header->magic != SKRED_SCOPE_MAGIC ||
       reader->header->version != SKRED_SCOPE_VERSION ||
       reader->header->header_bytes != sizeof(*reader->header) ||
@@ -524,4 +532,34 @@ int scope_ipc_reader_latest(const skred_scope_reader_t *reader, float *output,
     }
   }
   return 0;
+}
+
+
+int scope_ipc_reader_latest_events(const skred_scope_reader_t *reader, uint64_t *last_event_sequence, skred_scope_event_t *out_events, uint32_t max_events) {
+  if (!reader || !reader->header) return -1;
+  uint64_t seq = reader->header->event_sequence;
+  if (*last_event_sequence >= seq) return 0; // no new events
+  
+  uint32_t cap = reader->header->event_capacity;
+  if (cap == 0) return 0;
+  
+  uint64_t start_seq = *last_event_sequence;
+  if (seq - start_seq > max_events) {
+    start_seq = seq - max_events;
+  }
+  if (seq - start_seq > cap) {
+    start_seq = seq - cap;
+  }
+  
+  skred_scope_event_t *events = (skred_scope_event_t *)((char *)reader->header + 
+      sizeof(skred_scope_header_t) + 
+      (size_t)reader->header->capacity_frames * reader->header->channel_count * sizeof(float));
+      
+  int count = 0;
+  for (uint64_t s = start_seq; s < seq; s++) {
+    out_events[count++] = events[s % cap];
+  }
+  
+  *last_event_sequence = seq;
+  return count;
 }

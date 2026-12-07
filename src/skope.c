@@ -39,10 +39,23 @@
 #include <time.h>
 
 #if defined(_WIN32)
+#  include <winsock2.h>
+#  include <ws2tcpip.h>
 #  include <windows.h>
+#else
+#  include <arpa/inet.h>
+#  include <errno.h>
+#  include <fcntl.h>
+#  include <netinet/in.h>
+#  include <pthread.h>
+#  include <sys/socket.h>
+#  include <unistd.h>
 #endif
 
 #include "raylib.h"
+#ifdef SKOPE_HAVE_MINIAUDIO
+#include "miniaudio.h"
+#endif
 #ifndef SKOPE_USE_EXTERNAL_SCOPE_IPC
 #define SK_SCOPE_IPC_IMPLEMENTATION
 #endif
@@ -226,8 +239,16 @@ typedef struct {
 
 #define SKOPE_MAX_SOURCES 4
 
+typedef enum {
+  SRC_SHM = 0,
+  SRC_STDIN,
+  SRC_UDP,
+  SRC_AUDIO
+} skope_src_kind_t;
+
 typedef struct {
   skred_scope_reader_t reader;
+  skope_src_kind_t kind;
   int     connected;
   char    name[SKRED_SCOPE_NAME_MAX];
   int     filter_pair;          // -1 = all active pairs, 0..4 = specific pair
@@ -236,6 +257,27 @@ typedef struct {
   uint64_t last_generation;
   uint64_t last_event_sequence;
   float  *scratch;
+
+  // Local non-SHM source state (stdin / udp / live audio)
+  float  *local_ring;
+  uint32_t local_cap;
+  uint32_t local_rate;
+  int     local_ch;
+  int     udp_port;
+#if defined(_WIN32)
+  SOCKET  udp_sock;
+  HANDLE  stdin_thread;
+#else
+  int     udp_sock;
+  pthread_t stdin_thread;
+#endif
+  int     stdin_thread_active;
+  volatile int local_stop;
+  skred_scope_header_t local_hdr;
+#ifdef SKOPE_HAVE_MINIAUDIO
+  ma_device audio_dev;
+  int     audio_started;
+#endif
 } skope_source_t;
 
 typedef struct {
@@ -487,19 +529,64 @@ static void skope_parse_source_arg(const char *arg, char *name_out,
 static void skope_init(skope_t *s, int argc, char **argv) {
   memset(s, 0, sizeof(*s));
 
-  if (argc > 1) {
-    s->num_sources = argc - 1;
-    if (s->num_sources > SKOPE_MAX_SOURCES) s->num_sources = SKOPE_MAX_SOURCES;
-    for (int i = 0; i < s->num_sources; i++) {
-      s->sources[i].reader.fd = -1;
-      s->sources[i].last_connect_attempt = -1e9;
-      skope_parse_source_arg(argv[i + 1], s->sources[i].name,
-                             sizeof(s->sources[i].name),
-                             &s->sources[i].filter_pair);
+  uint32_t opt_rate = 48000;
+  int opt_ch = 2;
+
+  for (int i = 1; i < argc && s->num_sources < SKOPE_MAX_SOURCES; i++) {
+    if (strcmp(argv[i], "--rate") == 0 && i + 1 < argc) {
+      int r = atoi(argv[++i]);
+      if (r >= 8000 && r <= 384000) opt_rate = (uint32_t)r;
+    } else if (strcmp(argv[i], "--ch") == 0 && i + 1 < argc) {
+      int c = atoi(argv[++i]);
+      if (c == 1 || c == 2) opt_ch = c;
+    } else if (strcmp(argv[i], "--stdin") == 0 || strcmp(argv[i], "-") == 0) {
+      skope_source_t *src = &s->sources[s->num_sources++];
+      src->kind = SRC_STDIN;
+      src->reader.fd = -1;
+      src->udp_sock = -1;
+      src->last_connect_attempt = -1e9;
+      src->filter_pair = 0;
+      src->local_rate = opt_rate;
+      src->local_ch = opt_ch;
+      snprintf(src->name, sizeof(src->name), "stdin");
+    } else if (strcmp(argv[i], "--udp") == 0 && i + 1 < argc) {
+      int port = atoi(argv[++i]);
+      skope_source_t *src = &s->sources[s->num_sources++];
+      src->kind = SRC_UDP;
+      src->reader.fd = -1;
+      src->udp_sock = -1;
+      src->last_connect_attempt = -1e9;
+      src->filter_pair = 0;
+      src->local_rate = opt_rate;
+      src->local_ch = opt_ch;
+      src->udp_port = port > 0 ? port : 9000;
+      snprintf(src->name, sizeof(src->name), "udp:%d", src->udp_port);
+    } else if (strcmp(argv[i], "--audio") == 0) {
+      skope_source_t *src = &s->sources[s->num_sources++];
+      src->kind = SRC_AUDIO;
+      src->reader.fd = -1;
+      src->udp_sock = -1;
+      src->last_connect_attempt = -1e9;
+      src->filter_pair = 0;
+      src->local_rate = opt_rate;
+      src->local_ch = opt_ch;
+      snprintf(src->name, sizeof(src->name), "audio-in");
+    } else {
+      skope_source_t *src = &s->sources[s->num_sources++];
+      src->kind = SRC_SHM;
+      src->reader.fd = -1;
+      src->udp_sock = -1;
+      src->last_connect_attempt = -1e9;
+      skope_parse_source_arg(argv[i], src->name, sizeof(src->name),
+                             &src->filter_pair);
     }
-  } else {
+  }
+
+  if (s->num_sources == 0) {
     s->num_sources = 1;
+    s->sources[0].kind = SRC_SHM;
     s->sources[0].reader.fd = -1;
+    s->sources[0].udp_sock = -1;
     s->sources[0].last_connect_attempt = -1e9;
     s->sources[0].filter_pair = -1;
     snprintf(s->sources[0].name, sizeof(s->sources[0].name), "%s", kDefaultName);
@@ -594,6 +681,67 @@ static uint64_t shm_load64(const volatile uint64_t *v) {
   return __atomic_load_n(v, __ATOMIC_ACQUIRE);
 #endif
 }
+
+static void shm_store64(volatile uint64_t *v, uint64_t next) {
+#if defined(_WIN32) || defined(_WIN64)
+  InterlockedExchange64((volatile LONG64 *)v, (LONG64)next);
+#else
+  __atomic_store_n(v, next, __ATOMIC_RELEASE);
+#endif
+}
+
+static void skope_local_push(skope_source_t *src, const float *in_frames, int n_frames) {
+  if (!src || !src->local_ring || !in_frames || n_frames <= 0) return;
+  uint32_t cap = src->local_cap;
+  uint64_t wf  = shm_load64(&src->local_hdr.write_frame);
+  uint64_t seq = shm_load64(&src->local_hdr.sequence);
+  shm_store64(&src->local_hdr.sequence, seq + 1);
+  int ch = src->local_ch < 1 ? 1 : (src->local_ch > 2 ? 2 : src->local_ch);
+  for (int i = 0; i < n_frames; i++) {
+    uint32_t idx = (uint32_t)((wf + (uint64_t)i) % cap);
+    float l = in_frames[i * ch];
+    float r = (ch == 2) ? in_frames[i * ch + 1] : l;
+    src->local_ring[(size_t)idx * RECORD_CHANNELS + 0] = l;
+    src->local_ring[(size_t)idx * RECORD_CHANNELS + 1] = r;
+  }
+  shm_store64(&src->local_hdr.write_frame, wf + (uint64_t)n_frames);
+  shm_store64(&src->local_hdr.sequence, seq + 2);
+}
+
+#ifndef _WIN32
+static void *skope_stdin_worker(void *arg) {
+  skope_source_t *src = (skope_source_t *)arg;
+  float buf[256 * 2];
+  int ch = src->local_ch < 1 ? 1 : (src->local_ch > 2 ? 2 : src->local_ch);
+  while (!src->local_stop) {
+    size_t got = fread(buf, sizeof(float) * (size_t)ch, 256, stdin);
+    if (got == 0) break;
+    skope_local_push(src, buf, (int)got);
+  }
+  return NULL;
+}
+#else
+static DWORD WINAPI skope_stdin_worker(LPVOID arg) {
+  skope_source_t *src = (skope_source_t *)arg;
+  float buf[256 * 2];
+  int ch = src->local_ch < 1 ? 1 : (src->local_ch > 2 ? 2 : src->local_ch);
+  while (!src->local_stop) {
+    size_t got = fread(buf, sizeof(float) * (size_t)ch, 256, stdin);
+    if (got == 0) break;
+    skope_local_push(src, buf, (int)got);
+  }
+  return 0;
+}
+#endif
+
+#ifdef SKOPE_HAVE_MINIAUDIO
+static void skope_audio_capture_cb(ma_device *dev, void *out, const void *in, ma_uint32 n) {
+  (void)out;
+  if (!in || n == 0) return;
+  skope_source_t *src = (skope_source_t *)dev->pUserData;
+  skope_local_push(src, (const float *)in, (int)n);
+}
+#endif
 
 static int skope_ensure_sample_capacity(skope_t *s, uint32_t frames) {
   if (frames <= s->sample_capacity) return 1;
@@ -753,25 +901,151 @@ static const char *text_mode_name(text_mode_t mode) {
   }
 }
 
+static void skope_init_local_ring(skope_source_t *src) {
+  src->local_cap = SKOPE_CAPTURE_FRAMES;
+  if (!src->local_ring) {
+    src->local_ring = (float *)calloc(
+      (size_t)src->local_cap * RECORD_CHANNELS, sizeof(float));
+  }
+  memset(&src->local_hdr, 0, sizeof(src->local_hdr));
+  src->local_hdr.magic            = SKRED_SCOPE_MAGIC;
+  src->local_hdr.version          = SKRED_SCOPE_VERSION;
+  src->local_hdr.header_bytes     = sizeof(src->local_hdr);
+  src->local_hdr.sample_rate      = src->local_rate ? src->local_rate : 48000;
+  src->local_hdr.channel_count    = SKRED_SCOPE_CHANNELS;
+  src->local_hdr.capacity_frames  = src->local_cap;
+  src->local_hdr.channel_mask     = 0x3u;
+  src->local_hdr.track_count      = 1;
+  src->local_hdr.track_name_bytes = SKRED_SCOPE_TRACK_NAME_MAX;
+  src->local_hdr.generation       = 1;
+  src->local_hdr.active           = 1;
+  src->local_hdr.track_volume_db[0] = NAN;
+  snprintf(src->local_hdr.track_name[0], SKRED_SCOPE_TRACK_NAME_MAX,
+           "%s", src->name);
+  src->reader.header = &src->local_hdr;
+  src->reader.frames = src->local_ring;
+  snprintf(src->reader.name, sizeof(src->reader.name), "%s", src->name);
+}
+
 static int skope_try_connect_src(skope_t *s, int idx) {
   skope_source_t *src = &s->sources[idx];
-  if (scope_ipc_reader_open(&src->reader, src->name) != 0) return 0;
-  src->connected           = 1;
-  src->last_write_frame    = shm_load64(&src->reader.header->write_frame);
-  src->last_generation     = src->reader.header->generation;
-  src->last_event_sequence = src->reader.header->event_sequence;
-  skope_ensure_sample_capacity(s, src->reader.header->capacity_frames);
+  if (src->kind == SRC_SHM) {
+    if (scope_ipc_reader_open(&src->reader, src->name) != 0) return 0;
+    src->connected           = 1;
+    src->last_write_frame    = shm_load64(&src->reader.header->write_frame);
+    src->last_generation     = src->reader.header->generation;
+    src->last_event_sequence = src->reader.header->event_sequence;
+    skope_ensure_sample_capacity(s, src->reader.header->capacity_frames);
+    skope_rebuild_slots(s);
+    return 1;
+  }
+
+  skope_init_local_ring(src);
+  if (!src->local_ring) return 0;
+
+  if (src->kind == SRC_STDIN) {
+    src->local_stop = 0;
+#ifndef _WIN32
+    if (pthread_create(&src->stdin_thread, NULL, skope_stdin_worker, src) != 0) return 0;
+#else
+    src->stdin_thread = CreateThread(NULL, 0, skope_stdin_worker, src, 0, NULL);
+    if (!src->stdin_thread) return 0;
+#endif
+    src->stdin_thread_active = 1;
+  } else if (src->kind == SRC_UDP) {
+#ifdef _WIN32
+    static int wsa_ok = 0;
+    if (!wsa_ok) { WSADATA w; WSAStartup(MAKEWORD(2, 2), &w); wsa_ok = 1; }
+    SOCKET fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd == INVALID_SOCKET) return 0;
+    u_long nb = 1;
+    ioctlsocket(fd, FIONBIO, &nb);
+#else
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return 0;
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+#endif
+    int opt = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof(opt));
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_ANY);
+    sa.sin_port = htons((uint16_t)src->udp_port);
+    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+#ifdef _WIN32
+      closesocket(fd);
+#else
+      close(fd);
+#endif
+      return 0;
+    }
+    src->udp_sock = fd;
+  } else if (src->kind == SRC_AUDIO) {
+#ifdef SKOPE_HAVE_MINIAUDIO
+    ma_device_config cfg = ma_device_config_init(ma_device_type_capture);
+    cfg.capture.format   = ma_format_f32;
+    cfg.capture.channels = (ma_uint32)(src->local_ch == 1 ? 1 : 2);
+    cfg.sampleRate       = src->local_rate ? src->local_rate : 48000;
+    cfg.dataCallback     = skope_audio_capture_cb;
+    cfg.pUserData        = src;
+    if (ma_device_init(NULL, &cfg, &src->audio_dev) != MA_SUCCESS ||
+        ma_device_start(&src->audio_dev) != MA_SUCCESS) {
+      return 0;
+    }
+    src->audio_started = 1;
+#else
+    fprintf(stderr, "skope: --audio requires miniaudio (not compiled in)\n");
+    return 0;
+#endif
+  }
+
+  src->connected        = 1;
+  src->last_write_frame = 0;
+  src->last_generation  = 1;
+  skope_ensure_sample_capacity(s, src->local_cap);
   skope_rebuild_slots(s);
   return 1;
 }
 
 static void skope_disconnect_src(skope_t *s, int idx) {
   skope_source_t *src = &s->sources[idx];
-  if (src->connected) {
+  if (!src->connected) return;
+  if (src->kind == SRC_SHM) {
     scope_ipc_reader_close(&src->reader);
-    src->connected = 0;
-    skope_rebuild_slots(s);
+  } else {
+    src->local_stop = 1;
+    if (src->stdin_thread_active) {
+#ifndef _WIN32
+      pthread_detach(src->stdin_thread);
+#else
+      CloseHandle(src->stdin_thread);
+#endif
+      src->stdin_thread_active = 0;
+    }
+    if (src->udp_sock >= 0) {
+#ifdef _WIN32
+      closesocket(src->udp_sock);
+      src->udp_sock = INVALID_SOCKET;
+#else
+      close(src->udp_sock);
+      src->udp_sock = -1;
+#endif
+    }
+#ifdef SKOPE_HAVE_MINIAUDIO
+    if (src->audio_started) {
+      ma_device_uninit(&src->audio_dev);
+      src->audio_started = 0;
+    }
+#endif
+    free(src->local_ring);
+    src->local_ring = NULL;
+    src->reader.header = NULL;
+    src->reader.frames = NULL;
   }
+  src->connected = 0;
+  skope_rebuild_slots(s);
 }
 
 // ---------------------------------------------------------------------------
@@ -957,24 +1231,37 @@ static int skope_poll(skope_t *s) {
     any_connected = 1;
     if (s->paused && !s->view_dirty) continue;
 
+    if (src->kind == SRC_UDP && src->udp_sock >= 0) {
+      float pkt_buf[1024];
+      int ch = src->local_ch < 1 ? 1 : (src->local_ch > 2 ? 2 : src->local_ch);
+      for (int p = 0; p < 32; p++) {
+        int got = (int)recvfrom(src->udp_sock, (char *)pkt_buf, sizeof(pkt_buf), 0, NULL, NULL);
+        if (got <= 0) break;
+        int n_frames = got / (int)(sizeof(float) * (size_t)ch);
+        if (n_frames > 0) skope_local_push(src, pkt_buf, n_frames);
+      }
+    }
+
     uint64_t wf = shm_load64(&src->reader.header->write_frame);
     if (wf != src->last_write_frame || s->view_dirty) {
       src->last_write_frame = wf;
       any_new = 1;
     }
 
-    skred_scope_event_t events[4];
-    int event_count = scope_ipc_reader_latest_events(
-      &src->reader, &src->last_event_sequence, events, 4);
-    if (event_count > 0) {
-      if (s->num_sources > 1) {
-        snprintf(s->status_text, sizeof(s->status_text), "[%.10s] %s",
-                 src->name, events[event_count - 1].text);
-      } else {
-        snprintf(s->status_text, sizeof(s->status_text), "%s",
-                 events[event_count - 1].text);
+    if (src->kind == SRC_SHM) {
+      skred_scope_event_t events[4];
+      int event_count = scope_ipc_reader_latest_events(
+        &src->reader, &src->last_event_sequence, events, 4);
+      if (event_count > 0) {
+        if (s->num_sources > 1) {
+          snprintf(s->status_text, sizeof(s->status_text), "[%.10s] %s",
+                   src->name, events[event_count - 1].text);
+        } else {
+          snprintf(s->status_text, sizeof(s->status_text), "%s",
+                   events[event_count - 1].text);
+        }
+        s->needs_redraw = 1;
       }
-      s->needs_redraw = 1;
     }
   }
 

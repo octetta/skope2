@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(skope VERSION 0.3.0 LANGUAGES C)
+project(skope VERSION 0.4.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -109,6 +109,19 @@ else()
   )
 endif()
 
+find_path(SKOPE_MINIAUDIO_DIR miniaudio.h
+  HINTS
+    ${raylib_SOURCE_DIR}/src/external
+    ${CMAKE_BINARY_DIR}/_deps/raylib-src/src/external
+    /usr/include
+    /usr/local/include
+)
+if(SKOPE_MINIAUDIO_DIR)
+  target_compile_definitions(skope PRIVATE SKOPE_HAVE_MINIAUDIO=1)
+  target_include_directories(skope PRIVATE ${SKOPE_MINIAUDIO_DIR})
+  message(STATUS "skope: live audio capture enabled (${SKOPE_MINIAUDIO_DIR})")
+endif()
+
 # The Unix scope transport uses the POSIX shared-memory APIs.
 if(NOT WIN32)
   target_compile_definitions(skope PRIVATE _POSIX_C_SOURCE=200809L)
@@ -152,7 +165,7 @@ elseif(APPLE)
     ${COREGRAPHICS_FRAMEWORK}
   )
 elseif(WIN32)
-  target_link_libraries(skope PRIVATE winmm)
+  target_link_libraries(skope PRIVATE winmm ws2_32)
 endif()
 
 # ---------------------------------------------------------------------------

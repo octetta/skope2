@@ -1,6 +1,6 @@
 # skope2 — Tektronix-inspired audio oscilloscope
 
-Version: `0.3.0` (vendoring `sk_scope_ipc` `v0.1.0`)
+Version: `0.4.0` (vendoring `sk_scope_ipc` `v0.1.0`)
 
 ## What This Is
 
@@ -25,6 +25,9 @@ make run                           # connects to default shm name "skred-scope"
 ./build/skope my-scope             # connect to a custom shm name
 ./build/skope skred-scope voder2k  # multi-source in one window
 ./build/skope skred-scope:0 voder2k:0  # focus on pair 0 from each source
+./build/skope --audio              # live microphone / line-in capture
+./build/skope --stdin --rate 48000 --ch 2  # raw float32 PCM from stdin
+./build/skope --udp 9000 --rate 48000 --ch 1  # raw float32 UDP packets
 ```
 
 Defaults: `shm-name = skred-scope`. The app reconnects automatically while it

@@ -1,25 +1,41 @@
-# skope — audio oscilloscope for skred
+# skope2 — Tektronix-inspired audio oscilloscope
 
-A Tektronix-inspired audio oscilloscope that reads from the `scope-ipc`
-shared memory ring buffer written by skred. Built on
-[raylib](https://www.raylib.com/) for portability across Linux, macOS, and
-Windows.
+Version: `0.1.1` (vendoring `sk_scope_ipc` `v0.1.0`)
 
-```
-skope [shm-name]
+## What This Is
+
+`skope2` is a standalone, cross-platform C11/raylib real-time audio oscilloscope that attaches read-only to the [`sk_scope_ipc`](https://github.com/octetta/sk_scope_ipc) shared-memory audio + event ring buffer. It supports Stacked, Overlay, and Lissajous X-Y phase views across 5 stereo pairs (10 channels) plus live event-marker overlays.
+
+## Why I'd Use It
+
+- **Zero-impact DSP monitoring**: reads shared memory with lock-free seqlock snapshots, so the audio engine never blocks or allocates.
+- **Idle-friendly**: polls `write_frame` and skips redraws when audio is silent, keeping CPU near 0%.
+- **Portable**: single CMake/Makefile build on Linux, macOS, and Windows using raylib 5.5.
+
+## Where octetta Uses It
+
+- **sk3** (`skred`): pairs with `sk3`'s `scope-ipc` publisher to inspect live master + 4 track stereo buses and sequence/note events in real time.
+- **Standalone DSP tools**: works with any producer using [`sk_scope_ipc`](https://github.com/octetta/sk_scope_ipc).
+
+## Quick Example
+
+```sh
+make build
+make run               # connects to default shm name "skred-scope"
+./build/skope my-scope # or connect to a custom shm name
 ```
 
 Defaults: `shm-name = skred-scope`. The app reconnects automatically while it
-waits for skred to publish the shared-memory scope buffer. On Windows the name
-is mapped into the current user's `Local\\` object namespace; pass the same
+waits for a producer to publish the shared-memory scope buffer. On Windows the
+name is mapped into the current user's `Local\\` object namespace; pass the same
 plain name to both programs.
 
 ---
 
-## Channel layout (from synth-types.h)
+## Channel layout (`sk_scope_ipc`)
 
 ```
-RECORD_CHANNELS = RECORD_TRACK_COUNT * AUDIO_CHANNELS = 5 * 2 = 10
+SKRED_SCOPE_CHANNELS = SKRED_SCOPE_TRACK_COUNT * 2 = 5 * 2 = 10
 ```
 
 | CH | Description            |
@@ -50,7 +66,15 @@ RECORD_CHANNELS = RECORD_TRACK_COUNT * AUDIO_CHANNELS = 5 * 2 = 10
 raylib is fetched automatically from GitHub by CMake (tag 5.5) unless you
 have a system installation.
 
-### Quick build (Linux)
+### Quick build (Linux / Makefile)
+
+```sh
+make help
+make build
+make run
+```
+
+Or directly with CMake:
 
 ```sh
 mkdir build && cd build
@@ -231,28 +255,31 @@ pass `-DPLATFORM=PLATFORM_DESKTOP_SDL2` to cmake) and install
 ## File layout
 
 ```
-skope/
+skope2/
 ├── CMakeLists.txt
+├── LICENSE
+├── LICENSE.txt
+├── Makefile
 ├── README.md
-├── compat/
-│   ├── synth-types.h          ← real header from skred (RECORD_CHANNELS=10)
-│   └── portable_atomic.h      ← inline shim: GCC __atomic / Win32 Interlocked
+├── VERSION
 ├── cmake/
 │   ├── dpi.manifest           ← Windows Per-Monitor DPI awareness v2 manifest
 │   └── dpi.rc.in              ← MinGW resource file to embed the manifest
 └── src/
     ├── skope.c                ← oscilloscope application
-    ├── scope-ipc.c            ← copy from skred (producer + reader impl)
-    └── scope-ipc.h            ← copy from skred
+    ├── scope-ipc.h            ← thin wrapper + RECORD_CHANNELS alias
+    └── vendor/
+        └── sk_scope_ipc/      ← vendored octetta/sk_scope_ipc (v0.1.0)
 ```
 
 ---
 
-## Updating scope-ipc from skred
+## Updating `sk_scope_ipc`
 
-The `src/scope-ipc.*` files are direct copies from the skred source tree.
-They support POSIX shared memory and Windows named file mappings. When
-skred's IPC format changes (new magic, version bump, header layout
-change), copy the new files over and rebuild. The `_Static_assert` checks
-in `scope-ipc.h` will catch layout mismatches at compile time before any
-misreads can occur at runtime.
+`src/vendor/sk_scope_ipc/` is vendored from [`octetta/sk_scope_ipc`](https://github.com/octetta/sk_scope_ipc).
+To update, copy `sk_scope_ipc.h`, `VERSION`, and `LICENSE` into `src/vendor/sk_scope_ipc/` and rebuild (`make build`).
+The `_Static_assert` checks in `sk_scope_ipc.h` catch header layout mismatches at compile time before any misreads occur at runtime.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

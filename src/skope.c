@@ -222,19 +222,32 @@ typedef struct {
 // App state
 // ---------------------------------------------------------------------------
 
+#define SKOPE_MAX_SOURCES 4
+
 typedef struct {
-  // connection
   skred_scope_reader_t reader;
   int     connected;
   char    name[SKRED_SCOPE_NAME_MAX];
+  int     filter_pair;          // -1 = all active pairs, 0..4 = specific pair
   double  last_connect_attempt;
   uint64_t last_write_frame;
   uint64_t last_generation;
-  char status_text[SKRED_SCOPE_EVENT_TEXT_MAX];
   uint64_t last_event_sequence;
+  float  *scratch;
+} skope_source_t;
+
+typedef struct {
+  // connections
+  skope_source_t sources[SKOPE_MAX_SOURCES];
+  int     num_sources;
+  int     slot_source[SKOPE_NUM_PAIRS];
+  int     slot_pair[SKOPE_NUM_PAIRS];
+  char    slot_label[SKOPE_NUM_PAIRS][48];
+  int     connected;            // 1 if any source is connected
+  char    name[SKRED_SCOPE_NAME_MAX];
+  char    status_text[SKRED_SCOPE_EVENT_TEXT_MAX];
 
   // buffers
-  float  *scratch;
   trace_t history[SKOPE_TRACE_HISTORY];
   int     history_head;
   int     history_count;
@@ -246,10 +259,11 @@ typedef struct {
   pair_state_t pairs[SKOPE_NUM_PAIRS];
   int          selected_pair;   // which pair [ ] / scale / position acts on
 
-  // trigger (operates on the L channel of the selected pair)
+  // trigger (operates on the L channel of the selected pair or independently)
   trig_mode_t  trig_mode;
   trig_edge_t  trig_edge;
   int          trig_pair;       // which pair is the trigger source
+  int          trig_independent;// 0 = linked to trig_pair, 1 = per-band/per-source
   float        trig_level;
   float        trig_holdoff_s;
   double       last_trig_time;
@@ -326,10 +340,12 @@ static Color color_alpha(Color c, float a) {
 // Forward declarations
 // ---------------------------------------------------------------------------
 
-static void   skope_init(skope_t *s, const char *name);
+static void   skope_init(skope_t *s, int argc, char **argv);
 static void   skope_shutdown(skope_t *s);
-static int    skope_try_connect(skope_t *s);
-static void   skope_disconnect(skope_t *s);
+static int    skope_try_connect_src(skope_t *s, int idx);
+static void   skope_disconnect_src(skope_t *s, int idx);
+static void   skope_rebuild_slots(skope_t *s);
+static const skope_source_t *skope_primary_source(const skope_t *s);
 static int    skope_poll(skope_t *s);
 static int    skope_handle_input(skope_t *s);  // returns 1 if any input consumed
 static void   skope_draw(skope_t *s);
@@ -345,8 +361,11 @@ static void draw_lissajous_cell(skope_t *s, const trace_t *t, Rectangle cell, in
 static void   skope_draw_hud(skope_t *s, float hud_y, float hud_h);
 static void   skope_draw_help(skope_t *s);
 static void   skope_draw_buffer_overview(skope_t *s, Rectangle r);
-static int    skope_find_trigger(skope_t *s, const float *samples,
-                                  int frames, int *out_idx, float *out_fract);
+static int    skope_find_auto_sync_ch(const float *samples, int frames,
+                                      int ch, int *out_idx, float *out_fract);
+static int    skope_find_trigger_ch(const skope_t *s, const float *samples,
+                                    int frames, int ch, int *out_idx,
+                                    float *out_fract);
 static int    skope_ensure_sample_capacity(skope_t *s, uint32_t frames);
 static int    skope_reader_window(const skred_scope_reader_t *reader,
                                   uint64_t first_frame, uint32_t count,
@@ -363,10 +382,8 @@ static uint64_t shm_load64(const volatile uint64_t *v);
 // ---------------------------------------------------------------------------
 
 int main(int argc, char **argv) {
-  const char *name = argc > 1 ? argv[1] : kDefaultName;
-
   skope_t s;
-  skope_init(&s, name);
+  skope_init(&s, argc, argv);
 
   SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_WINDOW_HIGHDPI |
                  FLAG_VSYNC_HINT);
@@ -443,26 +460,69 @@ int main(int argc, char **argv) {
 // Init / shutdown
 // ---------------------------------------------------------------------------
 
-static void skope_init(skope_t *s, const char *name) {
+static void skope_parse_source_arg(const char *arg, char *name_out,
+                                   size_t name_cap, int *filter_pair_out) {
+  *filter_pair_out = -1;
+  const char *colon = strrchr(arg, ':');
+  if (colon && colon[1] >= '0' && colon[1] < '0' + SKOPE_NUM_PAIRS && !colon[2]) {
+    size_t len = (size_t)(colon - arg);
+    if (len >= name_cap) len = name_cap - 1;
+    memcpy(name_out, arg, len);
+    name_out[len] = '\0';
+    *filter_pair_out = colon[1] - '0';
+  } else {
+    snprintf(name_out, name_cap, "%s", arg);
+  }
+}
+
+static void skope_init(skope_t *s, int argc, char **argv) {
   memset(s, 0, sizeof(*s));
-  snprintf(s->name, sizeof(s->name), "%s", name);
-  s->reader.fd = -1;
+
+  if (argc > 1) {
+    s->num_sources = argc - 1;
+    if (s->num_sources > SKOPE_MAX_SOURCES) s->num_sources = SKOPE_MAX_SOURCES;
+    for (int i = 0; i < s->num_sources; i++) {
+      s->sources[i].reader.fd = -1;
+      s->sources[i].last_connect_attempt = -1e9;
+      skope_parse_source_arg(argv[i + 1], s->sources[i].name,
+                             sizeof(s->sources[i].name),
+                             &s->sources[i].filter_pair);
+    }
+  } else {
+    s->num_sources = 1;
+    s->sources[0].reader.fd = -1;
+    s->sources[0].last_connect_attempt = -1e9;
+    s->sources[0].filter_pair = -1;
+    snprintf(s->sources[0].name, sizeof(s->sources[0].name), "%s", kDefaultName);
+  }
+
+  snprintf(s->name, sizeof(s->name), "%s", s->sources[0].name);
+  for (int i = 1; i < s->num_sources; i++) {
+    size_t cur = strlen(s->name);
+    if (cur + 2 < sizeof(s->name)) {
+      snprintf(s->name + cur, sizeof(s->name) - cur, ", %s",
+               s->sources[i].name);
+    }
+  }
 
   for (int p = 0; p < SKOPE_NUM_PAIRS; p++) {
     s->pairs[p].enabled      = 1;
     s->pairs[p].volts_per_div = 0.2f;
     s->pairs[p].offset_div   = 0.0f;
     s->pairs[p].viz_mode     = VIZ_TIME;
+    s->slot_source[p] = (p < SKOPE_NUM_PAIRS) ? 0 : -1;
+    s->slot_pair[p]   = p;
   }
   s->selected_pair = 0;
 
-  s->trig_mode     = TRIG_AUTO;
-  s->trig_edge     = EDGE_RISING;
-  s->trig_pair     = 0;
-  s->trig_level    = 0.0f;
-  s->trig_holdoff_s= 0.0f;
-  s->last_trig_time= -1e9;
-  s->armed         = 1;
+  s->trig_mode        = TRIG_AUTO;
+  s->trig_edge        = EDGE_RISING;
+  s->trig_pair        = 0;
+  s->trig_independent = (s->num_sources > 1) ? 1 : 0;
+  s->trig_level       = 0.0f;
+  s->trig_holdoff_s   = 0.0f;
+  s->last_trig_time   = -1e9;
+  s->armed            = 1;
 
   s->view_mode     = VIEW_STACKED;
   s->persistence   = 0;
@@ -481,8 +541,10 @@ static void skope_init(skope_t *s, const char *name) {
   s->dpi_x         = 1.0f;
   s->dpi_y         = 1.0f;
 
-  s->scratch = calloc((size_t)SKOPE_CAPTURE_FRAMES * RECORD_CHANNELS,
-                      sizeof(float));
+  for (int i = 0; i < s->num_sources; i++) {
+    s->sources[i].scratch = calloc((size_t)SKOPE_CAPTURE_FRAMES * RECORD_CHANNELS,
+                                   sizeof(float));
+  }
   for (int i = 0; i < SKOPE_TRACE_HISTORY; i++) {
     s->history[i].samples = calloc(
       (size_t)SKOPE_CAPTURE_FRAMES * RECORD_CHANNELS, sizeof(float));
@@ -492,13 +554,15 @@ static void skope_init(skope_t *s, const char *name) {
   s->sample_capacity = SKOPE_CAPTURE_FRAMES;
   s->view_offset_frames = 0;
   s->view_dirty = 1;
-  s->last_connect_attempt = -1e9;
+  skope_rebuild_slots(s);
 }
 
 static void skope_shutdown(skope_t *s) {
-  skope_disconnect(s);
+  for (int i = 0; i < s->num_sources; i++) {
+    skope_disconnect_src(s, i);
+    free(s->sources[i].scratch);
+  }
   UnloadFont(g_hd_font);
-  free(s->scratch);
   for (int i = 0; i < SKOPE_TRACE_HISTORY; i++) free(s->history[i].samples);
 }
 
@@ -517,20 +581,18 @@ static uint64_t shm_load64(const volatile uint64_t *v) {
 static int skope_ensure_sample_capacity(skope_t *s, uint32_t frames) {
   if (frames <= s->sample_capacity) return 1;
 
-  float *new_scratch = realloc(s->scratch,
-                               (size_t)frames * RECORD_CHANNELS * sizeof(float));
-  if (!new_scratch) return 0;
-  
+  for (int i = 0; i < s->num_sources; i++) {
+    float *new_scratch = realloc(s->sources[i].scratch,
+                                 (size_t)frames * RECORD_CHANNELS * sizeof(float));
+    if (!new_scratch) return 0;
+    s->sources[i].scratch = new_scratch;
+  }
+
   float *new_history[SKOPE_TRACE_HISTORY];
   for (int i = 0; i < SKOPE_TRACE_HISTORY; i++) {
     new_history[i] = realloc(s->history[i].samples,
                              (size_t)frames * RECORD_CHANNELS * sizeof(float));
     if (!new_history[i]) {
-      // On failure, we've already realloc'd some buffers to larger sizes, but
-      // we haven't updated sample_capacity. This is safe, as realloc leaves
-      // the original pointer valid (or replaces it with a larger block). 
-      // We must just ensure we don't lose the pointers that did succeed.
-      s->scratch = new_scratch;
       for (int j = 0; j < i; j++) {
         s->history[j].samples = new_history[j];
       }
@@ -538,8 +600,6 @@ static int skope_ensure_sample_capacity(skope_t *s, uint32_t frames) {
     }
   }
 
-  // All reallocs succeeded, update all pointers and capacity safely.
-  s->scratch = new_scratch;
   for (int i = 0; i < SKOPE_TRACE_HISTORY; i++) {
     s->history[i].samples = new_history[i];
   }
@@ -582,19 +642,88 @@ static int skope_reader_window(const skred_scope_reader_t *reader,
   return 0;
 }
 
-static const char *skope_pair_name(skope_t *s, int pair) {
-  if (s->connected && s->reader.header &&
-      pair >= 0 && pair < (int)s->reader.header->track_count &&
-      s->reader.header->track_name[pair][0]) {
-    return s->reader.header->track_name[pair];
+static const skope_source_t *skope_primary_source(const skope_t *s) {
+  for (int i = 0; i < s->num_sources; i++) {
+    if (s->sources[i].connected && s->sources[i].reader.header)
+      return &s->sources[i];
   }
-  return kDefaultPairName[pair];
+  return &s->sources[0];
+}
+
+static void skope_rebuild_slots(skope_t *s) {
+  if (s->num_sources == 1 && s->sources[0].filter_pair < 0) {
+    for (int p = 0; p < SKOPE_NUM_PAIRS; p++) {
+      s->slot_source[p] = 0;
+      s->slot_pair[p]   = p;
+    }
+    return;
+  }
+
+  int slot = 0;
+  for (int i = 0; i < s->num_sources && slot < SKOPE_NUM_PAIRS; i++) {
+    const skope_source_t *src = &s->sources[i];
+    if (src->filter_pair >= 0) {
+      s->slot_source[slot] = i;
+      s->slot_pair[slot]   = src->filter_pair;
+      s->pairs[slot].enabled = 1;
+      slot++;
+      continue;
+    }
+    uint32_t mask = (src->connected && src->reader.header)
+      ? src->reader.header->channel_mask : 0x3u;
+    int added = 0;
+    for (int p = 0; p < SKOPE_NUM_PAIRS && slot < SKOPE_NUM_PAIRS; p++) {
+      uint32_t pair_bits = (0x3u << (p * 2));
+      if (mask & pair_bits) {
+        s->slot_source[slot] = i;
+        s->slot_pair[slot]   = p;
+        s->pairs[slot].enabled = 1;
+        slot++;
+        added = 1;
+      }
+    }
+    if (!added && slot < SKOPE_NUM_PAIRS) {
+      s->slot_source[slot] = i;
+      s->slot_pair[slot]   = 0;
+      s->pairs[slot].enabled = 1;
+      slot++;
+    }
+  }
+  for (int p = slot; p < SKOPE_NUM_PAIRS; p++) {
+    s->slot_source[p] = -1;
+    s->slot_pair[p]   = 0;
+    s->pairs[p].enabled = 0;
+  }
+}
+
+static const char *skope_pair_name(skope_t *s, int pair) {
+  if (pair < 0 || pair >= SKOPE_NUM_PAIRS) return "?";
+  int si = s->slot_source[pair];
+  int sp = s->slot_pair[pair];
+  if (si < 0 || si >= s->num_sources) return "-";
+  const skope_source_t *src = &s->sources[si];
+  const char *base = kDefaultPairName[sp];
+  if (src->connected && src->reader.header &&
+      sp >= 0 && sp < (int)src->reader.header->track_count &&
+      src->reader.header->track_name[sp][0]) {
+    base = src->reader.header->track_name[sp];
+  }
+  if (s->num_sources == 1) return base;
+  char tmp[48];
+  snprintf(tmp, sizeof(tmp), "%.10s:%.8s", src->name, base);
+  memcpy(s->slot_label[pair], tmp, sizeof(s->slot_label[pair]));
+  return s->slot_label[pair];
 }
 
 static float skope_pair_db(skope_t *s, int pair) {
-  if (s->connected && s->reader.header &&
-      pair >= 0 && pair < (int)s->reader.header->track_count) {
-    return s->reader.header->track_volume_db[pair];
+  if (pair < 0 || pair >= SKOPE_NUM_PAIRS) return NAN;
+  int si = s->slot_source[pair];
+  int sp = s->slot_pair[pair];
+  if (si < 0 || si >= s->num_sources) return NAN;
+  const skope_source_t *src = &s->sources[si];
+  if (src->connected && src->reader.header &&
+      sp >= 0 && sp < (int)src->reader.header->track_count) {
+    return src->reader.header->track_volume_db[sp];
   }
   return NAN;
 }
@@ -607,21 +736,24 @@ static const char *text_mode_name(text_mode_t mode) {
   }
 }
 
-static int skope_try_connect(skope_t *s) {
-  if (scope_ipc_reader_open(&s->reader, s->name) != 0) { printf("Failed to open reader!\n"); return 0; } else { printf("Reader opened successfully!\n"); }
-  s->connected     = 1;
-  s->last_write_frame = shm_load64(&s->reader.header->write_frame);
-  s->last_generation  = s->reader.header->generation;
-  s->status_text[0] = '\0';
-  s->last_event_sequence = s->reader.header->event_sequence;
-  skope_ensure_sample_capacity(s, s->reader.header->capacity_frames);
+static int skope_try_connect_src(skope_t *s, int idx) {
+  skope_source_t *src = &s->sources[idx];
+  if (scope_ipc_reader_open(&src->reader, src->name) != 0) return 0;
+  src->connected           = 1;
+  src->last_write_frame    = shm_load64(&src->reader.header->write_frame);
+  src->last_generation     = src->reader.header->generation;
+  src->last_event_sequence = src->reader.header->event_sequence;
+  skope_ensure_sample_capacity(s, src->reader.header->capacity_frames);
+  skope_rebuild_slots(s);
   return 1;
 }
 
-static void skope_disconnect(skope_t *s) {
-  if (s->connected) {
-    scope_ipc_reader_close(&s->reader);
-    s->connected = 0;
+static void skope_disconnect_src(skope_t *s, int idx) {
+  skope_source_t *src = &s->sources[idx];
+  if (src->connected) {
+    scope_ipc_reader_close(&src->reader);
+    src->connected = 0;
+    skope_rebuild_slots(s);
   }
 }
 
@@ -658,143 +790,104 @@ static void skope_sleep(double sec) {
 // Poll / acquire
 // ---------------------------------------------------------------------------
 
-static int skope_find_auto_sync(skope_t *s, const float *samples, int frames, int *out_idx, float *out_fract) {
+static int skope_find_auto_sync_ch(const float *samples, int frames, int ch,
+                                   int *out_idx, float *out_fract) {
   if (frames < 2) return 0;
-  int ch = s->trig_pair * 2;
+
+  float max_val = 0.0f;
+  for (int i = 0; i < frames; i++) {
+    float v = fabsf(samples[(size_t)i * RECORD_CHANNELS + ch]);
+    if (v > max_val) max_val = v;
+  }
+  if (max_val < 0.001f) return 0;
+
+  // 1-pole LPF on trigger detection only so formant/noise ripples don't
+  // cause horizontal snapping between sub-harmonics.
+  const float alpha = 0.08f;
+  float hyst = fmaxf(0.002f, fminf(0.05f, max_val * 0.1f));
+  float lpf = samples[ch];
+  int trig_armed = (lpf <= -hyst);
+
   float max_slope = 0.0f;
   int best_idx = -1;
   float best_fract = 0.0f;
-  
-  float max_val = 0.0f;
-  for (int i = 0; i < frames; i++) {
-      float v = fabsf(samples[(size_t)i * RECORD_CHANNELS + ch]);
-      if (v > max_val) max_val = v;
-  }
-  if (max_val < 0.001f) return 0;
-  
+
   int search_start = frames / 3;
   if (search_start < 1) search_start = 1;
-  for (int i = search_start; i < frames; i++) {
-      float prev = samples[(size_t)(i-1) * RECORD_CHANNELS + ch];
-      float cur  = samples[(size_t)i     * RECORD_CHANNELS + ch];
-      if (prev <= 0.0f && cur >= 0.0f) {
-          float slope = cur - prev;
-          if (slope > max_slope) {
-              max_slope = slope;
-              best_idx = i;
-              best_fract = (0.0f - prev) / (slope + 1e-6f);
-          }
+  for (int i = 1; i < frames; i++) {
+    float raw = samples[(size_t)i * RECORD_CHANNELS + ch];
+    float prev_lpf = lpf;
+    lpf += alpha * (raw - lpf);
+    if (lpf <= -hyst) trig_armed = 1;
+    if (i >= search_start && trig_armed && prev_lpf <= 0.0f && lpf >= 0.0f) {
+      float slope = lpf - prev_lpf;
+      if (slope > max_slope) {
+        max_slope = slope;
+        best_idx = i;
+        best_fract = (0.0f - prev_lpf) / (slope + 1e-6f);
       }
+      trig_armed = 0;
+    }
   }
-  
+
   if (best_idx > 0) {
-      if (out_idx) *out_idx = best_idx;
-      if (out_fract) *out_fract = best_fract;
-      return 1;
+    if (out_idx) *out_idx = best_idx;
+    if (out_fract) *out_fract = best_fract;
+    return 1;
   }
   return 0;
 }
 
-static int skope_find_trigger(skope_t *s, const float *samples,
-                               int frames, int *out_idx, float *out_fract) {
+static int skope_find_trigger_ch(const skope_t *s, const float *samples,
+                                 int frames, int ch, int *out_idx,
+                                 float *out_fract) {
   if (frames < 2) return 0;
-  int ch = s->trig_pair * 2;   // L channel of trigger pair
   float level = s->trig_level;
+  const float alpha = 0.12f;
+  const float hyst  = 0.025f;
+  float lpf = samples[ch];
+  int trig_armed = (s->trig_edge == EDGE_RISING)
+    ? (lpf < level - hyst)
+    : (lpf > level + hyst);
+
   int search_start = frames / 3;
   if (search_start < 1) search_start = 1;
-  for (int i = search_start; i < frames; i++) {
-    float prev = samples[(size_t)(i-1) * RECORD_CHANNELS + ch];
-    float cur  = samples[(size_t)i     * RECORD_CHANNELS + ch];
-    if (s->trig_edge == EDGE_RISING  && prev <= level && cur >= level) {
-      if (out_idx) *out_idx = i;
-      if (out_fract) *out_fract = (level - prev) / (cur - prev + 1e-6f);
-      return 1;
-    }
-    if (s->trig_edge == EDGE_FALLING && prev >= level && cur <= level) {
-      if (out_idx) *out_idx = i;
-      if (out_fract) *out_fract = (prev - level) / (prev - cur + 1e-6f);
-      return 1;
+  for (int i = 1; i < frames; i++) {
+    float raw = samples[(size_t)i * RECORD_CHANNELS + ch];
+    float prev_lpf = lpf;
+    lpf += alpha * (raw - lpf);
+    if (s->trig_edge == EDGE_RISING) {
+      if (lpf < level - hyst) trig_armed = 1;
+      if (i >= search_start && trig_armed && prev_lpf <= level && lpf >= level) {
+        if (out_idx) *out_idx = i;
+        if (out_fract) *out_fract = (level - prev_lpf) / (lpf - prev_lpf + 1e-6f);
+        return 1;
+      }
+    } else {
+      if (lpf > level + hyst) trig_armed = 1;
+      if (i >= search_start && trig_armed && prev_lpf >= level && lpf <= level) {
+        if (out_idx) *out_idx = i;
+        if (out_fract) *out_fract = (prev_lpf - level) / (prev_lpf - lpf + 1e-6f);
+        return 1;
+      }
     }
   }
   return 0;
 }
 
-static int skope_poll(skope_t *s) {
-  double now = skope_now();
-
-  if (!s->connected) {
-    if (now - s->last_connect_attempt < SKOPE_RECONNECT_S) return 0;
-    s->last_connect_attempt = now;
-    if (!skope_try_connect(s)) return 0;
-  }
-
-  if (!s->reader.header) { skope_disconnect(s); return 0; }
-
-  if (shm_load64(&s->reader.header->active) == 0) {
-    skope_disconnect(s);
-    s->last_connect_attempt = -1e9;
-    return 0;
-  }
-
-  uint64_t gen = s->reader.header->generation;
-  if (gen != s->last_generation) {
-    skope_disconnect(s);
-    s->last_connect_attempt = -1e9;
-    return 0;
-  }
-
-  if (s->paused && !s->view_dirty) return 0;
-
-  uint64_t wf = shm_load64(&s->reader.header->write_frame);
-  if (wf == s->last_write_frame && !s->view_dirty) return 0;
-  s->last_write_frame = wf;
-
-  uint32_t capacity = s->reader.header->capacity_frames;
-
-  if (s->connected && s->reader.header) {
-    skred_scope_event_t events[4];
-    int event_count = scope_ipc_reader_latest_events(&s->reader, &s->last_event_sequence, events, 4);
-    if (event_count > 0) {
-      strncpy(s->status_text, events[event_count - 1].text, SKRED_SCOPE_EVENT_TEXT_MAX);
-      s->status_text[SKRED_SCOPE_EVENT_TEXT_MAX - 1] = '\0';
-      s->needs_redraw = 1;
-    }
-  }
-  if (!skope_ensure_sample_capacity(s, capacity)) return 0;
-
-  uint32_t available = wf < capacity ? (uint32_t)wf : capacity;
-  if (available < 2) return 0;
-  uint64_t oldest = wf - available;
-
-  int win_i = frames_for_window(s, (int)available);
-  uint32_t win = (uint32_t)win_i;
-  uint64_t max_offset = available > win ? (uint64_t)(available - win) : 0;
-  if (s->view_offset_frames > max_offset)
-    s->view_offset_frames = max_offset;
-
-  // We need to capture more than 'win' frames so we have room to shift the window
-  // for trigger alignment. We grab win * 2 frames if possible.
-  uint32_t fetch = win * 2;
-  if (fetch > capacity) fetch = capacity;
-  
-  uint64_t visible_end = wf - s->view_offset_frames;
-  if (visible_end < oldest + fetch) visible_end = oldest + fetch;
-  if (visible_end > wf) visible_end = wf;
-  uint64_t first = visible_end - fetch;
-
-  int count = skope_reader_window(&s->reader, first, fetch, s->scratch);
-  if (count <= 0) return 0;
-
-  // Trigger alignment only applies to the live edge of the buffer. Once the
-  // user scrolls back, the visible window is treated as a memory view.
+static int skope_align_source_pair(const skope_t *s, const float *scratch,
+                                   int count, int win, int pair, double now,
+                                   int *out_src_offset, int *out_trig_idx,
+                                   float *out_trig_fract, int *out_have_trig) {
   int trig_idx = 0;
   float trig_fract = 0.0f;
   int have_trig = 0;
-  
+  int ch = pair * 2;
+
   if (s->trig_mode == TRIG_AUTO) {
-      have_trig = skope_find_auto_sync(s, s->scratch, count, &trig_idx, &trig_fract);
+    have_trig = skope_find_auto_sync_ch(scratch, count, ch, &trig_idx, &trig_fract);
   } else {
-      have_trig = skope_find_trigger(s, s->scratch, count, &trig_idx, &trig_fract);
+    have_trig = skope_find_trigger_ch(s, scratch, count, ch, &trig_idx, &trig_fract);
   }
 
   if (s->view_offset_frames == 0 &&
@@ -802,35 +895,200 @@ static int skope_poll(skope_t *s) {
     if (!have_trig) return 0;
     if (s->trig_mode == TRIG_SINGLE && !s->armed) return 0;
     if (now - s->last_trig_time < (double)s->trig_holdoff_s) return 0;
-    s->last_trig_time = now;
-    if (s->trig_mode == TRIG_SINGLE) s->armed = 0;
   }
 
   int src_offset = 0;
   if (s->view_offset_frames == 0 && have_trig) {
-    // Anchor trigger at 20% of the display window (0.2 * win)
     int lead = (int)(0.2f * win);
     src_offset = trig_idx - lead;
     if (src_offset < 0) src_offset = 0;
   }
-  
-  // We only ever need to copy exactly 'win' frames to the trace
-  int copy_count = count - src_offset;
-  if (copy_count > win) copy_count = win;
+  *out_src_offset = src_offset;
+  *out_trig_idx   = trig_idx;
+  *out_trig_fract = trig_fract;
+  *out_have_trig  = have_trig;
+  return 1;
+}
+
+static int skope_poll(skope_t *s) {
+  double now = skope_now();
+  int any_connected = 0;
+  int any_new = 0;
+  int src_counts[SKOPE_MAX_SOURCES] = {0};
+  uint64_t src_first[SKOPE_MAX_SOURCES] = {0};
+
+  int win = frames_for_window(s, (int)s->sample_capacity);
+
+  for (int i = 0; i < s->num_sources; i++) {
+    skope_source_t *src = &s->sources[i];
+    if (!src->connected) {
+      if (now - src->last_connect_attempt >= SKOPE_RECONNECT_S) {
+        src->last_connect_attempt = now;
+        skope_try_connect_src(s, i);
+      }
+      if (!src->connected) continue;
+    }
+
+    if (!src->reader.header ||
+        shm_load64(&src->reader.header->active) == 0 ||
+        src->reader.header->generation != src->last_generation) {
+      skope_disconnect_src(s, i);
+      src->last_connect_attempt = -1e9;
+      continue;
+    }
+
+    any_connected = 1;
+    if (s->paused && !s->view_dirty) continue;
+
+    uint64_t wf = shm_load64(&src->reader.header->write_frame);
+    if (wf != src->last_write_frame || s->view_dirty) {
+      src->last_write_frame = wf;
+      any_new = 1;
+    }
+
+    skred_scope_event_t events[4];
+    int event_count = scope_ipc_reader_latest_events(
+      &src->reader, &src->last_event_sequence, events, 4);
+    if (event_count > 0) {
+      if (s->num_sources > 1) {
+        snprintf(s->status_text, sizeof(s->status_text), "[%.10s] %s",
+                 src->name, events[event_count - 1].text);
+      } else {
+        snprintf(s->status_text, sizeof(s->status_text), "%s",
+                 events[event_count - 1].text);
+      }
+      s->needs_redraw = 1;
+    }
+  }
+
+  s->connected = any_connected;
+  if (!any_connected || !any_new) return 0;
+  if (s->paused && !s->view_dirty) return 0;
+
+  // Read latest fetch window from each connected source
+  for (int i = 0; i < s->num_sources; i++) {
+    skope_source_t *src = &s->sources[i];
+    if (!src->connected || !src->reader.header) continue;
+    uint32_t capacity = src->reader.header->capacity_frames;
+    if (!skope_ensure_sample_capacity(s, capacity)) continue;
+
+    uint64_t wf = shm_load64(&src->reader.header->write_frame);
+    uint32_t available = wf < capacity ? (uint32_t)wf : capacity;
+    if (available < 2) continue;
+    uint64_t oldest = wf - available;
+
+    int src_win = frames_for_window(s, (int)available);
+    if (i == 0 || src_win < win) win = src_win;
+    uint64_t max_offset = available > (uint32_t)src_win
+      ? (uint64_t)(available - (uint32_t)src_win) : 0;
+    if (s->view_offset_frames > max_offset)
+      s->view_offset_frames = max_offset;
+
+    uint32_t fetch = (uint32_t)src_win * 2u;
+    if (fetch > capacity) fetch = capacity;
+
+    uint64_t visible_end = wf - s->view_offset_frames;
+    if (visible_end < oldest + fetch) visible_end = oldest + fetch;
+    if (visible_end > wf) visible_end = wf;
+    uint64_t first = visible_end - fetch;
+
+    int count = skope_reader_window(&src->reader, first, fetch, src->scratch);
+    if (count > 0) {
+      src_counts[i] = count;
+      src_first[i]  = first;
+    }
+  }
 
   int next = (s->history_head + 1) % SKOPE_TRACE_HISTORY;
   trace_t *dst = &s->history[next];
-  if (copy_count > 0) {
-    memcpy(dst->samples,
-           s->scratch + (size_t)src_offset * RECORD_CHANNELS,
-           (size_t)copy_count * RECORD_CHANNELS * sizeof(float));
+
+  if (s->num_sources == 1 && !s->trig_independent &&
+      s->sources[0].filter_pair < 0) {
+    int count = src_counts[0];
+    if (count <= 0) return 0;
+    int src_offset = 0, trig_idx = 0, have_trig = 0;
+    float trig_fract = 0.0f;
+    if (!skope_align_source_pair(s, s->sources[0].scratch, count, win,
+                                 s->trig_pair, now, &src_offset, &trig_idx,
+                                 &trig_fract, &have_trig)) {
+      return 0;
+    }
+    if (s->view_offset_frames == 0 &&
+        (s->trig_mode == TRIG_NORMAL || s->trig_mode == TRIG_SINGLE)) {
+      s->last_trig_time = now;
+      if (s->trig_mode == TRIG_SINGLE) s->armed = 0;
+    }
+    int copy_count = count - src_offset;
+    if (copy_count > win) copy_count = win;
+    if (copy_count > 0) {
+      memcpy(dst->samples,
+             s->sources[0].scratch + (size_t)src_offset * RECORD_CHANNELS,
+             (size_t)copy_count * RECORD_CHANNELS * sizeof(float));
+    }
+    dst->frame_count = copy_count;
+    dst->first_frame = src_first[0] + (uint64_t)src_offset;
+    dst->captured_at = now;
+    dst->valid = 1;
+    dst->trig_fract = have_trig ? trig_fract : 0.0f;
+    dst->trig_idx = have_trig ? (trig_idx - src_offset) : 0;
+  } else {
+    // Independent per-band / multi-source assembly into dst->samples
+    int out_frames = win;
+    if (out_frames < 2) return 0;
+    memset(dst->samples, 0, (size_t)out_frames * RECORD_CHANNELS * sizeof(float));
+
+    int primary_trig_idx = 0;
+    float primary_trig_fract = 0.0f;
+    int primary_have_trig = 0;
+    uint64_t primary_first = src_first[0];
+
+    for (int slot = 0; slot < SKOPE_NUM_PAIRS; slot++) {
+      int si = s->slot_source[slot];
+      int sp = s->slot_pair[slot];
+      if (si < 0 || si >= s->num_sources || src_counts[si] <= 0) continue;
+
+      const skope_source_t *src = &s->sources[si];
+      int count = src_counts[si];
+      int trig_ch_pair = s->trig_independent ? sp : s->slot_pair[s->trig_pair];
+      int src_offset = 0, trig_idx = 0, have_trig = 0;
+      float trig_fract = 0.0f;
+
+      if (!skope_align_source_pair(s, src->scratch, count, win, trig_ch_pair,
+                                   now, &src_offset, &trig_idx, &trig_fract,
+                                   &have_trig)) {
+        if (slot == s->selected_pair) return 0;
+        src_offset = 0;
+      }
+
+      int copy_count = count - src_offset;
+      if (copy_count > out_frames) copy_count = out_frames;
+      for (int f = 0; f < copy_count; f++) {
+        dst->samples[(size_t)f * RECORD_CHANNELS + slot * 2] =
+          src->scratch[(size_t)(src_offset + f) * RECORD_CHANNELS + sp * 2];
+        dst->samples[(size_t)f * RECORD_CHANNELS + slot * 2 + 1] =
+          src->scratch[(size_t)(src_offset + f) * RECORD_CHANNELS + sp * 2 + 1];
+      }
+      if (slot == s->selected_pair) {
+        primary_trig_idx   = have_trig ? (trig_idx - src_offset) : 0;
+        primary_trig_fract = have_trig ? trig_fract : 0.0f;
+        primary_have_trig  = have_trig;
+        primary_first      = src_first[si] + (uint64_t)src_offset;
+      }
+    }
+
+    if (s->view_offset_frames == 0 &&
+        (s->trig_mode == TRIG_NORMAL || s->trig_mode == TRIG_SINGLE)) {
+      s->last_trig_time = now;
+      if (s->trig_mode == TRIG_SINGLE) s->armed = 0;
+    }
+
+    dst->frame_count = out_frames;
+    dst->first_frame = primary_first;
+    dst->captured_at = now;
+    dst->valid = 1;
+    dst->trig_fract = primary_have_trig ? primary_trig_fract : 0.0f;
+    dst->trig_idx   = primary_trig_idx;
   }
-  dst->frame_count = copy_count;
-  dst->first_frame = first + (uint64_t)src_offset;
-  dst->captured_at = now;
-  dst->valid = 1;
-  dst->trig_fract = have_trig ? trig_fract : 0.0f;
-  dst->trig_idx = have_trig ? (trig_idx - src_offset) : 0;
 
   s->history_head = next;
   if (s->history_count < SKOPE_TRACE_HISTORY) s->history_count++;
@@ -909,6 +1167,13 @@ static int skope_handle_input(skope_t *s) {
     changed = 1;
   }
 
+  // Independent/linked trigger: I
+  if (IsKeyPressed(KEY_I)) {
+    s->trig_independent = !s->trig_independent;
+    s->view_dirty = 1;
+    changed = 1;
+  }
+
   // Trigger pair: F1-F5
   for (int p = 0; p < SKOPE_NUM_PAIRS; p++) {
     if (IsKeyPressed(KEY_F1 + p)) { s->trig_pair = p; changed = 1; }
@@ -946,10 +1211,11 @@ static int skope_handle_input(skope_t *s) {
   // through the shared-memory buffer instead.
   int shift = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
   if (shift && (IsKeyPressed(KEY_LEFT) || IsKeyPressed(KEY_RIGHT))) {
-    uint32_t capacity = s->connected && s->reader.header
-      ? s->reader.header->capacity_frames : s->sample_capacity;
-    uint64_t wf = s->connected && s->reader.header
-      ? shm_load64(&s->reader.header->write_frame) : 0;
+    const skope_source_t *psrc = skope_primary_source(s);
+    uint32_t capacity = psrc->connected && psrc->reader.header
+      ? psrc->reader.header->capacity_frames : s->sample_capacity;
+    uint64_t wf = psrc->connected && psrc->reader.header
+      ? shm_load64(&psrc->reader.header->write_frame) : 0;
     uint32_t available = wf < capacity ? (uint32_t)wf : capacity;
     int win_i = frames_for_window(s, available > 1 ? (int)available : 2);
     uint64_t max_offset = available > (uint32_t)win_i
@@ -1078,8 +1344,9 @@ static void skope_draw_grid(Rectangle r, int divs_x, int divs_y,
 // Compute how many frames to display given time/div, sample_rate, and
 // available frames in the trace.
 static int frames_for_window(skope_t *s, int available) {
-  uint32_t rate = s->connected && s->reader.header
-    ? s->reader.header->sample_rate : 44100;
+  const skope_source_t *psrc = skope_primary_source(s);
+  uint32_t rate = psrc->connected && psrc->reader.header
+    ? psrc->reader.header->sample_rate : 44100;
   if (!rate) rate = 44100;
   int n = (int)(s->time_per_div_s * 10.0f * (float)rate);
   if (n < 2) n = 2;
@@ -1172,6 +1439,51 @@ static void draw_pair_waveforms(Rectangle band,
   // of adjacent frames. This gives a solid ribbon where the stereo spread
   // is immediately visible as the ribbon width.
   int n = win;
+  if (n > (int)(band.width * 1.5f) && band.width >= 4.0f) {
+    // Min/max envelope per pixel column when zoomed out to prevent aliasing shimmer
+    int cols = (int)band.width;
+    if (cols < 2) cols = 2;
+    float clip_top = band.y, clip_bot = band.y + band.height;
+    #define CLIP(y) ((y) < clip_top ? clip_top : (y) > clip_bot ? clip_bot : (y))
+    for (int col = 0; col < cols; col++) {
+      int i0 = (int)(((int64_t)col * n) / cols);
+      int i1 = (int)(((int64_t)(col + 1) * n) / cols);
+      if (i1 <= i0) i1 = i0 + 1;
+      if (i0 >= count) break;
+      if (i1 > count) i1 = count;
+
+      float min_l = 1e9f, max_l = -1e9f;
+      float min_r = 1e9f, max_r = -1e9f;
+      for (int i = i0; i < i1; i++) {
+        float fl = samples[(size_t)(start + i) * RECORD_CHANNELS + chl];
+        float fr = samples[(size_t)(start + i) * RECORD_CHANNELS + chr];
+        if (fl < min_l) min_l = fl;
+        if (fl > max_l) max_l = fl;
+        if (fr < min_r) min_r = fr;
+        if (fr > max_r) max_r = fr;
+      }
+
+      float x = band.x + (float)col + 0.5f;
+      float y_l_top = CLIP(mid_y - off_px - (max_l / vpd) * div_h);
+      float y_l_bot = CLIP(mid_y - off_px - (min_l / vpd) * div_h);
+      float y_r_top = CLIP(mid_y - off_px - (max_r / vpd) * div_h);
+      float y_r_bot = CLIP(mid_y - off_px - (min_r / vpd) * div_h);
+      if (y_l_bot - y_l_top < 1.0f) { y_l_top -= 0.5f; y_l_bot += 0.5f; }
+      if (y_r_bot - y_r_top < 1.0f) { y_r_top -= 0.5f; y_r_bot += 0.5f; }
+
+      if (col_fill.a > 0) {
+        float ft = fminf(y_l_top, y_r_top);
+        float fb = fmaxf(y_l_bot, y_r_bot);
+        DrawLineEx((Vector2){x, ft}, (Vector2){x, fb}, 1.0f, col_fill);
+      }
+      DrawLineEx((Vector2){x, y_l_top}, (Vector2){x, y_l_bot}, lw * 2.0f, color_alpha(col_l, alpha * 0.25f));
+      DrawLineEx((Vector2){x, y_l_top}, (Vector2){x, y_l_bot}, lw, col_l);
+      DrawLineEx((Vector2){x, y_r_top}, (Vector2){x, y_r_bot}, fmaxf(1.0f, lw * 0.7f), col_r);
+    }
+    #undef CLIP
+    return;
+  }
+
   for (int i = 0; i < n - 1; i++) {
     int s0 = start + i, s1 = start + i + 1;
     float fl0 = 0.0f, fr0 = 0.0f, fl1 = 0.0f, fr1 = 0.0f;
@@ -1256,8 +1568,9 @@ static void skope_draw_stacked(skope_t *s, const trace_t *t,
   for (int p = 0; p < SKOPE_NUM_PAIRS; p++) if (s->pairs[p].enabled) active++;
   if (!active) return;
 
-  uint32_t rate = s->connected && s->reader.header
-    ? s->reader.header->sample_rate : 44100;
+  const skope_source_t *psrc = skope_primary_source(s);
+  uint32_t rate = psrc->connected && psrc->reader.header
+    ? psrc->reader.header->sample_rate : 44100;
 
   int win = frames_for_window(s, t->frame_count);
   int start;
@@ -1703,11 +2016,19 @@ static void skope_draw(skope_t *s) {
              (Color){TH(s,p31_dim).r, TH(s,p31_dim).g, TH(s,p31_dim).b, 160});
 
     // Centre: source name + sample rate (only when connected)
-    if (s->connected && s->reader.header) {
-      uint32_t rate = s->reader.header->sample_rate;
-      char centre[48];
-      snprintf(centre, sizeof(centre), "%.20s  %uHz",
-               s->reader.name, rate);
+    if (s->connected) {
+      const skope_source_t *psrc = skope_primary_source(s);
+      uint32_t rate = psrc->reader.header ? psrc->reader.header->sample_rate : 0;
+      char centre[64];
+      if (s->num_sources > 1) {
+        int conn_cnt = 0;
+        for (int i = 0; i < s->num_sources; i++) if (s->sources[i].connected) conn_cnt++;
+        snprintf(centre, sizeof(centre), "%d/%d SRCS  %uHz",
+                 conn_cnt, s->num_sources, rate);
+      } else {
+        snprintf(centre, sizeof(centre), "%.20s  %uHz",
+                 psrc->reader.name, rate);
+      }
       int cw = tek_measure(centre);
       tek_text(centre, sw / 2 - cw / 2, by0, g_hd_cell_h, TH(s, p31_dim));
     }
@@ -1881,10 +2202,11 @@ static void skope_draw_buffer_overview(skope_t *s, Rectangle r) {
              (Vector2){r.x + r.width, r.y + r.height},
              fmaxf(1.0f, s->dpi_y), frame);
 
-  if (!s->connected || !s->reader.header || s->history_head < 0) return;
+  const skope_source_t *psrc = skope_primary_source(s);
+  if (!s->connected || !psrc->reader.header || s->history_head < 0) return;
 
-  uint64_t wf = shm_load64(&s->reader.header->write_frame);
-  uint32_t capacity = s->reader.header->capacity_frames;
+  uint64_t wf = shm_load64(&psrc->reader.header->write_frame);
+  uint32_t capacity = psrc->reader.header->capacity_frames;
   uint32_t available = wf < capacity ? (uint32_t)wf : capacity;
   if (available < 2) return;
 
@@ -1933,16 +2255,19 @@ static void skope_draw_hud(skope_t *s, float hud_y, float hud_h) {
   // -------------------------------------------------------------------------
   {
     // Source line
-    if (s->connected && s->reader.header) {
-      uint32_t rate = s->reader.header->sample_rate;
-      uint32_t cap  = s->reader.header->capacity_frames;
-      uint64_t wf   = shm_load64(&s->reader.header->write_frame);
+    const skope_source_t *psrc = skope_primary_source(s);
+    if (s->connected && psrc->reader.header) {
+      uint32_t rate = psrc->reader.header->sample_rate;
+      uint32_t cap  = psrc->reader.header->capacity_frames;
+      uint64_t wf   = shm_load64(&psrc->reader.header->write_frame);
       char l1[128];
       if (s->status_text[0]) {
         snprintf(l1, sizeof(l1), "MSG: %s", s->status_text);
+      } else if (s->num_sources > 1) {
+        snprintf(l1, sizeof(l1), "SRCS:%.24s %uHz", s->name, rate);
       } else {
         snprintf(l1, sizeof(l1), "SRC:%.12s %uHz BUF%.1fs FRM%" PRIu64,
-                 s->reader.name, rate,
+                 psrc->reader.name, rate,
                  (double)cap / (rate ? rate : 1), wf);
       }
       tek_text(l1, pad, y, fh, TH(s, p31_mid));
@@ -1999,9 +2324,10 @@ static void skope_draw_hud(skope_t *s, float hud_y, float hud_h) {
 
     char l2[160];
     snprintf(l2, sizeof(l2),
-             "TRIG:%s%s SRC:%s LVL:%+.2f  "
+             "TRIG:%s%s(%s) SRC:%s LVL:%+.2f  "
              "%s T:%s  SEL:[%s]  %s",
-             tmode, tedge, skope_pair_name(s, s->trig_pair), s->trig_level,
+             tmode, tedge, s->trig_independent ? "IND" : "LNK",
+             skope_pair_name(s, s->trig_pair), s->trig_level,
              view_name(s->view_mode), tdiv,
              skope_pair_name(s, s->selected_pair),
              s->persistence ? "PRST:ON" : "PRST:OFF");
@@ -2098,6 +2424,7 @@ static void skope_draw_help(skope_t *s) {
     "-- TRIGGER --",
     "T      MODE AUTO/NORM/SNGL",
     "E      EDGE RISE/FALL",
+    "I      TRIG IND/LNK",
     "F1-F5  TRIG SOURCE",
     "UP/DN  TRIG LEVEL",
     "A      REARM SINGLE",

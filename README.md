@@ -1,6 +1,6 @@
 # skope2 — Tektronix-inspired audio oscilloscope
 
-Version: `0.1.1` (vendoring `sk_scope_ipc` `v0.1.0`)
+Version: `0.2.0` (vendoring `sk_scope_ipc` `v0.1.0`)
 
 ## What This Is
 
@@ -21,8 +21,10 @@ Version: `0.1.1` (vendoring `sk_scope_ipc` `v0.1.0`)
 
 ```sh
 make build
-make run               # connects to default shm name "skred-scope"
-./build/skope my-scope # or connect to a custom shm name
+make run                           # connects to default shm name "skred-scope"
+./build/skope my-scope             # connect to a custom shm name
+./build/skope skred-scope voder2k  # multi-source in one window
+./build/skope skred-scope:0 voder2k:0  # focus on pair 0 from each source
 ```
 
 Defaults: `shm-name = skred-scope`. The app reconnects automatically while it

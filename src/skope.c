@@ -170,6 +170,7 @@ typedef enum {
   VIZ_TIME = 0,
   VIZ_XY,
   VIZ_XY_ROT,
+  VIZ_FFT,
   VIZ_COUNT
 } pair_viz_mode_t;
 
@@ -201,6 +202,7 @@ typedef struct {
   int     enabled;
   float   volts_per_div;   // amplitude scale factor (normalised float units per division)
   float   offset_div;      // vertical centre offset in divisions
+  int     ac_coupled;      // 1 = subtract trace DC mean
   pair_viz_mode_t viz_mode;
 } pair_state_t;
 
@@ -277,6 +279,13 @@ typedef struct {
   int          show_grid;
   int          show_hud;
   int          show_help;
+  int          show_meas;
+  int          show_cursors;
+  float        cur_x[2];
+  float        cur_y[2];
+  int          drag_cursor;
+  int          shot_counter;
+  Rectangle    last_crt;
   int          paused;
   int          dark_mode;       // 1 = dark (phosphor), 0 = light (paper)
   const skope_theme_t *theme;  // pointer into kThemeDark or kThemeLight
@@ -531,6 +540,14 @@ static void skope_init(skope_t *s, int argc, char **argv) {
   s->show_grid     = 1;
   s->show_hud      = 1;
   s->show_help     = 0;
+  s->show_meas     = 1;
+  s->show_cursors  = 0;
+  s->cur_x[0]      = 0.25f;
+  s->cur_x[1]      = 0.75f;
+  s->cur_y[0]      = 0.25f;
+  s->cur_y[1]      = 0.75f;
+  s->drag_cursor   = -1;
+  s->shot_counter  = 0;
   s->paused        = 0;
   s->dark_mode     = 1;
   s->theme         = &kThemeDark;
@@ -1285,15 +1302,75 @@ static int skope_handle_input(skope_t *s) {
   // Help: /
   if (IsKeyPressed(KEY_SLASH)) { s->show_help = !s->show_help; changed = 1; }
 
+  // AC/DC coupling for selected pair: U
+  if (IsKeyPressed(KEY_U)) {
+    s->pairs[s->selected_pair].ac_coupled = !s->pairs[s->selected_pair].ac_coupled;
+    changed = 1;
+  }
+
+  // Measurements readout toggle: M
+  if (IsKeyPressed(KEY_M)) { s->show_meas = !s->show_meas; changed = 1; }
+
+  // Cursors toggle: C
+  if (IsKeyPressed(KEY_C)) { s->show_cursors = !s->show_cursors; changed = 1; }
+
+  // Screenshot capture: S
+  if (IsKeyPressed(KEY_S)) {
+    char fname[64];
+    snprintf(fname, sizeof(fname), "skope-%04d.png", ++s->shot_counter);
+    TakeScreenshot(fname);
+    snprintf(s->status_text, sizeof(s->status_text), "SAVED %.32s", fname);
+    changed = 1;
+  }
+
+  // Interactive cursor mouse dragging inside last_crt
+  if (s->show_cursors && s->last_crt.width > 10.0f && s->last_crt.height > 10.0f) {
+    Vector2 mp = GetMousePosition();
+    int in_crt = (mp.x >= s->last_crt.x && mp.x <= s->last_crt.x + s->last_crt.width &&
+                  mp.y >= s->last_crt.y && mp.y <= s->last_crt.y + s->last_crt.height);
+    int lbtn = IsMouseButtonDown(MOUSE_BUTTON_LEFT);
+    int rbtn = IsMouseButtonDown(MOUSE_BUTTON_RIGHT);
+    int hdrag = rbtn || (lbtn && (IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT)));
+
+    if ((lbtn || rbtn) && s->drag_cursor < 0 && in_crt) {
+      if (hdrag) {
+        float ny = (mp.y - s->last_crt.y) / s->last_crt.height;
+        s->drag_cursor = (fabsf(ny - s->cur_y[0]) <= fabsf(ny - s->cur_y[1])) ? 2 : 3;
+      } else {
+        float nx = (mp.x - s->last_crt.x) / s->last_crt.width;
+        s->drag_cursor = (fabsf(nx - s->cur_x[0]) <= fabsf(nx - s->cur_x[1])) ? 0 : 1;
+      }
+    }
+    if (!lbtn && !rbtn) {
+      s->drag_cursor = -1;
+    } else if (s->drag_cursor >= 0) {
+      if (s->drag_cursor < 2) {
+        float nx = (mp.x - s->last_crt.x) / s->last_crt.width;
+        if (nx < 0.0f) nx = 0.0f;
+        if (nx > 1.0f) nx = 1.0f;
+        s->cur_x[s->drag_cursor] = nx;
+      } else {
+        float ny = (mp.y - s->last_crt.y) / s->last_crt.height;
+        if (ny < 0.0f) ny = 0.0f;
+        if (ny > 1.0f) ny = 1.0f;
+        s->cur_y[s->drag_cursor - 2] = ny;
+      }
+      changed = 1;
+    }
+  }
+
   // Reset: R
   if (IsKeyPressed(KEY_R)) {
     for (int p = 0; p < SKOPE_NUM_PAIRS; p++) {
       s->pairs[p].volts_per_div = 0.2f;
       s->pairs[p].offset_div    = 0.0f;
+      s->pairs[p].ac_coupled    = 0;
     }
     s->time_per_div_s = 0.005f;
     s->trig_level     = 0.0f;
     s->view_offset_frames = 0;
+    s->cur_x[0] = 0.25f; s->cur_x[1] = 0.75f;
+    s->cur_y[0] = 0.25f; s->cur_y[1] = 0.75f;
     s->view_dirty = 1;
     changed = 1;
   }
@@ -1416,15 +1493,179 @@ static void draw_corr_meter(Rectangle bar, float rho, Color col) {
 //   offset_div: vertical centre offset in divisions
 //   div_h:      pixels per division inside this band
 //   alpha:      overall opacity (for persistence layers)
+static void skope_compute_pair_stats(const float *samples, int start, int count,
+                                     int p, int ac_coupled, uint32_t rate,
+                                     float *vpp_out, float *rms_out,
+                                     float *dc_out, float *f0_out) {
+  *vpp_out = 0.0f; *rms_out = 0.0f; *dc_out = 0.0f; *f0_out = 0.0f;
+  if (!samples || count < 2) return;
+  int ch = p * 2;
+  double sum = 0.0;
+  for (int i = 0; i < count; i++) {
+    sum += samples[(size_t)(start + i) * RECORD_CHANNELS + ch];
+  }
+  float mean = (float)(sum / (double)count);
+  float mn = 1e9f, mx = -1e9f;
+  double sq = 0.0;
+  for (int i = 0; i < count; i++) {
+    float v = samples[(size_t)(start + i) * RECORD_CHANNELS + ch];
+    if (ac_coupled) v -= mean;
+    if (v < mn) mn = v;
+    if (v > mx) mx = v;
+    sq += (double)v * (double)v;
+  }
+  *dc_out  = mean;
+  *vpp_out = mx - mn;
+  *rms_out = (float)sqrt(sq / (double)count);
+
+  if (rate > 0 && (*vpp_out) > 0.002f) {
+    float lpf = samples[(size_t)start * RECORD_CHANNELS + ch] - mean;
+    float hyst = fmaxf(0.001f, (*vpp_out) * 0.08f);
+    int armed = (lpf < -hyst);
+    int first_zc = -1, last_zc = -1, zc_count = 0;
+    for (int i = 1; i < count; i++) {
+      float cur = samples[(size_t)(start + i) * RECORD_CHANNELS + ch] - mean;
+      float prev_lpf = lpf;
+      lpf += 0.12f * (cur - lpf);
+      if (lpf < -hyst) armed = 1;
+      if (armed && prev_lpf <= 0.0f && lpf >= 0.0f) {
+        if (first_zc < 0) first_zc = i;
+        last_zc = i;
+        zc_count++;
+        armed = 0;
+      }
+    }
+    if (zc_count >= 2 && last_zc > first_zc) {
+      float avg_period = (float)(last_zc - first_zc) / (float)(zc_count - 1);
+      *f0_out = (float)rate / avg_period;
+    }
+  }
+}
+
+static void skope_fft(float *re, float *im, int n) {
+  for (int i = 1, j = 0; i < n; i++) {
+    int bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) {
+      float tr = re[i]; re[i] = re[j]; re[j] = tr;
+      float ti = im[i]; im[i] = im[j]; im[j] = ti;
+    }
+  }
+  for (int len = 2; len <= n; len <<= 1) {
+    float ang = -2.0f * 3.14159265358979f / (float)len;
+    float wlen_r = cosf(ang), wlen_i = sinf(ang);
+    for (int i = 0; i < n; i += len) {
+      float wr = 1.0f, wi = 0.0f;
+      int half = len >> 1;
+      for (int j = 0; j < half; j++) {
+        float ur = re[i + j], ui = im[i + j];
+        float vr = re[i + j + half] * wr - im[i + j + half] * wi;
+        float vi = re[i + j + half] * wi + im[i + j + half] * wr;
+        re[i + j]        = ur + vr; im[i + j]        = ui + vi;
+        re[i + j + half] = ur - vr; im[i + j + half] = ui - vi;
+        float nwr = wr * wlen_r - wi * wlen_i;
+        wi = wr * wlen_i + wi * wlen_r;
+        wr = nwr;
+      }
+    }
+  }
+}
+
+static void draw_fft_cell(skope_t *s, const trace_t *t, Rectangle band,
+                          int p, float alpha) {
+  const skope_source_t *psrc = skope_primary_source(s);
+  uint32_t rate = psrc->connected && psrc->reader.header
+    ? psrc->reader.header->sample_rate : 44100;
+  if (!rate) rate = 44100;
+
+  int nfft = 1024;
+  while (nfft > t->frame_count && nfft > 64) nfft >>= 1;
+  if (t->frame_count < 64) return;
+
+  float re[1024], im[1024];
+  int start = t->frame_count - nfft;
+  int ch = p * 2;
+  double mean = 0.0;
+  for (int i = 0; i < nfft; i++) {
+    mean += t->samples[(size_t)(start + i) * RECORD_CHANNELS + ch];
+  }
+  mean /= (double)nfft;
+  for (int i = 0; i < nfft; i++) {
+    float hann = 0.5f * (1.0f - cosf(2.0f * 3.14159265358979f * (float)i / (float)(nfft - 1)));
+    float v = t->samples[(size_t)(start + i) * RECORD_CHANNELS + ch] - (float)mean;
+    re[i] = v * hann;
+    im[i] = 0.0f;
+  }
+  skope_fft(re, im, nfft);
+
+  Color col = color_alpha(kPairColor[p], alpha);
+  Color col_fill = pair_color_fill(p, (unsigned char)(45 * alpha));
+  float lw = fmaxf(1.0f, 1.5f * s->dpi_y);
+
+  float fmin = 20.0f;
+  float fmax = (float)rate * 0.5f;
+  if (fmax <= fmin) fmax = 22050.0f;
+  float log_min = log10f(fmin), log_max = log10f(fmax);
+
+  // Subtle decade markers (100Hz, 1kHz, 10kHz)
+  const float marks[] = {100.0f, 1000.0f, 10000.0f};
+  for (int m = 0; m < 3; m++) {
+    if (marks[m] > fmin && marks[m] < fmax) {
+      float u = (log10f(marks[m]) - log_min) / (log_max - log_min);
+      int mx = (int)(band.x + u * band.width);
+      DrawLine(mx, (int)band.y, mx, (int)(band.y + band.height), TH(s, grid_major));
+    }
+  }
+
+  int bins = nfft / 2;
+  float prev_x = 0.0f, prev_y = 0.0f;
+  int has_prev = 0;
+  float bot_y = band.y + band.height;
+  for (int px = 0; px < (int)band.width; px += 2) {
+    float u = (float)px / fmaxf(1.0f, band.width - 1.0f);
+    float freq = powf(10.0f, log_min + u * (log_max - log_min));
+    int b = (int)((freq * (float)nfft) / (float)rate + 0.5f);
+    if (b < 1) b = 1;
+    if (b >= bins) b = bins - 1;
+    float mag = sqrtf(re[b] * re[b] + im[b] * im[b]) * (2.0f / (float)nfft);
+    float db = 20.0f * log10f(mag + 1e-6f);
+    if (db < -80.0f) db = -80.0f;
+    if (db > 0.0f)   db = 0.0f;
+    float norm = (db + 80.0f) / 80.0f;
+    float x = band.x + (float)px;
+    float y = bot_y - norm * (band.height - 4.0f) - 2.0f;
+    if (col_fill.a > 0) {
+      DrawLineEx((Vector2){x, bot_y}, (Vector2){x, y}, 2.0f, col_fill);
+    }
+    if (has_prev) {
+      DrawLineEx((Vector2){prev_x, prev_y}, (Vector2){x, y}, lw * 2.5f, color_alpha(col, alpha * 0.25f));
+      DrawLineEx((Vector2){prev_x, prev_y}, (Vector2){x, y}, lw, col);
+    }
+    prev_x = x; prev_y = y;
+    has_prev = 1;
+  }
+}
+
 static void draw_pair_waveforms(Rectangle band,
                                  const float *samples, int start, int count, int win,
                                  int p, float vpd, float offset_div,
-                                 float div_h, float alpha,
+                                 int ac_coupled, float div_h, float alpha,
                                  float dpi_scale, float fract_offset) {
   if (win < 2) return;
 
   int chl = p * 2;
   int chr = p * 2 + 1;
+  float dc_l = 0.0f, dc_r = 0.0f;
+  if (ac_coupled && count > 0) {
+    double sl = 0.0, sr = 0.0;
+    for (int i = 0; i < count; i++) {
+      sl += samples[(size_t)(start + i) * RECORD_CHANNELS + chl];
+      sr += samples[(size_t)(start + i) * RECORD_CHANNELS + chr];
+    }
+    dc_l = (float)(sl / (double)count);
+    dc_r = (float)(sr / (double)count);
+  }
   float mid_y = band.y + band.height / 2.0f;
   float off_px = offset_div * div_h;
 
@@ -1455,8 +1696,8 @@ static void draw_pair_waveforms(Rectangle band,
       float min_l = 1e9f, max_l = -1e9f;
       float min_r = 1e9f, max_r = -1e9f;
       for (int i = i0; i < i1; i++) {
-        float fl = samples[(size_t)(start + i) * RECORD_CHANNELS + chl];
-        float fr = samples[(size_t)(start + i) * RECORD_CHANNELS + chr];
+        float fl = samples[(size_t)(start + i) * RECORD_CHANNELS + chl] - dc_l;
+        float fr = samples[(size_t)(start + i) * RECORD_CHANNELS + chr] - dc_r;
         if (fl < min_l) min_l = fl;
         if (fl > max_l) max_l = fl;
         if (fr < min_r) min_r = fr;
@@ -1488,12 +1729,12 @@ static void draw_pair_waveforms(Rectangle band,
     int s0 = start + i, s1 = start + i + 1;
     float fl0 = 0.0f, fr0 = 0.0f, fl1 = 0.0f, fr1 = 0.0f;
     if (i < count) {
-      fl0 = samples[(size_t)s0 * RECORD_CHANNELS + chl];
-      fr0 = samples[(size_t)s0 * RECORD_CHANNELS + chr];
+      fl0 = samples[(size_t)s0 * RECORD_CHANNELS + chl] - dc_l;
+      fr0 = samples[(size_t)s0 * RECORD_CHANNELS + chr] - dc_r;
     }
     if (i + 1 < count) {
-      fl1 = samples[(size_t)s1 * RECORD_CHANNELS + chl];
-      fr1 = samples[(size_t)s1 * RECORD_CHANNELS + chr];
+      fl1 = samples[(size_t)s1 * RECORD_CHANNELS + chl] - dc_l;
+      fr1 = samples[(size_t)s1 * RECORD_CHANNELS + chr] - dc_r;
     }
 
     float x0 = band.x + (band.width * ((float)i - fract_offset))     / (float)(win > 1 ? win - 1 : 1);
@@ -1607,7 +1848,11 @@ static void skope_draw_stacked(skope_t *s, const trace_t *t,
       if (s->show_grid) skope_draw_grid(band, 10, 8, s->dpi_y, s->theme);
       draw_pair_waveforms(band, t->samples, start, count, win,
                           p, vpd, s->pairs[p].offset_div,
+                          s->pairs[p].ac_coupled,
                           div_h, alpha, s->dpi_y, t->trig_fract);
+    } else if (s->pairs[p].viz_mode == VIZ_FFT) {
+      if (s->show_grid) skope_draw_grid(band, 10, 4, s->dpi_y, s->theme);
+      draw_fft_cell(s, t, band, p, alpha);
     } else {
       if (s->show_grid) skope_draw_grid(band, 8, 8, s->dpi_y, s->theme);
       float rot = (s->pairs[p].viz_mode == VIZ_XY_ROT) ? (float)GetTime() * 1.5f : 0.0f;
@@ -1640,6 +1885,9 @@ static void skope_draw_stacked(skope_t *s, const trace_t *t,
       int leg_x = (int)(plot.x + mkr_sz + fw) + lbl_w + fw;
       tek_text("L", leg_x,            row0_y, fh, lcol);
       tek_text("R", leg_x + fw * 2,   row0_y, fh, rcol);
+      if (s->pairs[p].ac_coupled) {
+        tek_text("AC", leg_x + fw * 4, row0_y, fh, TH(s, amber));
+      }
     } else {
       tek_text(pname, (int)(plot.x + 2), row0_y, fh, lcol);
     }
@@ -1752,7 +2000,10 @@ static void skope_draw_overlay(skope_t *s, const trace_t *t,
     if (s->pairs[p].viz_mode == VIZ_TIME) {
       draw_pair_waveforms(plot, t->samples, start, count, win,
                           p, vpd, s->pairs[p].offset_div,
+                          s->pairs[p].ac_coupled,
                           div_h, alpha, s->dpi_y, t->trig_fract);
+    } else if (s->pairs[p].viz_mode == VIZ_FFT) {
+      draw_fft_cell(s, t, plot, p, alpha);
     } else {
       float rot = (s->pairs[p].viz_mode == VIZ_XY_ROT) ? (float)GetTime() * 1.5f : 0.0f;
       draw_lissajous_cell(s, t, plot, p, alpha, rot);
@@ -1919,7 +2170,11 @@ static void skope_draw_grid_layout(skope_t *s, const trace_t *t, Rectangle plot,
       float div_h = cell.height / 8.0f;
       draw_pair_waveforms(cell, t->samples, start, count, win,
                           p, vpd, s->pairs[p].offset_div,
+                          s->pairs[p].ac_coupled,
                           div_h, alpha, s->dpi_y, t->trig_fract);
+    } else if (s->pairs[p].viz_mode == VIZ_FFT) {
+      if (s->show_grid) skope_draw_grid(cell, 10, 4, s->dpi_y, s->theme);
+      draw_fft_cell(s, t, cell, p, alpha);
     } else {
       if (s->show_grid) skope_draw_grid(cell, 8, 8, s->dpi_y, s->theme);
       float rot = (s->pairs[p].viz_mode == VIZ_XY_ROT) ? (float)GetTime() * 1.5f : 0.0f;
@@ -2142,6 +2397,7 @@ static void skope_draw(skope_t *s) {
   // black-gradient corners would look wrong. Four gradient rectangles,
   // each ~5% of the CRT dimension wide/tall.
   // -------------------------------------------------------------------------
+  s->last_crt = crt;
   if (s->dark_mode) {
     int vw = (int)(crt.width  * 0.05f);
     int vh = (int)(crt.height * 0.05f);
@@ -2175,6 +2431,67 @@ static void skope_draw(skope_t *s) {
              (int)(crt.x + crt.width  - tw - margin),
              (int)(crt.y + crt.height - g_hd_cell_h - margin),
              g_hd_cell_h, TH(s, p31_mid));
+
+    // Live measurements on selected pair (bottom-left of CRT)
+    if (s->show_meas && s->history_head >= 0) {
+      trace_t *ct = &s->history[s->history_head];
+      const skope_source_t *psrc = skope_primary_source(s);
+      uint32_t rate = psrc->connected && psrc->reader.header
+        ? psrc->reader.header->sample_rate : 44100;
+      int win = frames_for_window(s, ct->frame_count);
+      int start = (s->trig_mode != TRIG_AUTO || ct->trig_idx > 0)
+        ? ct->trig_idx - (int)(0.2f * win)
+        : ct->frame_count / 3 - (int)(0.2f * win);
+      if (start < 0) start = 0;
+      int count = win;
+      if (start + count > ct->frame_count) count = ct->frame_count - start;
+
+      float vpp = 0.0f, rms = 0.0f, dc = 0.0f, f0 = 0.0f;
+      skope_compute_pair_stats(ct->samples, start, count, s->selected_pair,
+                               s->pairs[s->selected_pair].ac_coupled,
+                               rate, &vpp, &rms, &dc, &f0);
+      char meas[96];
+      if (f0 >= 10.0f) {
+        snprintf(meas, sizeof(meas), "Vpp:%.3f RMS:%.3f DC:%+.3f f0:%.1fHz",
+                 vpp, rms, dc, f0);
+      } else {
+        snprintf(meas, sizeof(meas), "Vpp:%.3f RMS:%.3f DC:%+.3f f0:--",
+                 vpp, rms, dc);
+      }
+      tek_text(meas, (int)(crt.x + margin),
+               (int)(crt.y + crt.height - g_hd_cell_h - margin),
+               g_hd_cell_h, TH(s, p31_mid));
+    }
+
+    // Interactive time & voltage cursors
+    if (s->show_cursors) {
+      Color cur_col = TH(s, amber);
+      Color cur_dim = (Color){cur_col.r, cur_col.g, cur_col.b, 160};
+      float x1 = crt.x + s->cur_x[0] * crt.width;
+      float x2 = crt.x + s->cur_x[1] * crt.width;
+      float y1 = crt.y + s->cur_y[0] * crt.height;
+      float y2 = crt.y + s->cur_y[1] * crt.height;
+      DrawLine((int)x1, (int)crt.y, (int)x1, (int)(crt.y + crt.height), cur_dim);
+      DrawLine((int)x2, (int)crt.y, (int)x2, (int)(crt.y + crt.height), cur_dim);
+      DrawLine((int)crt.x, (int)y1, (int)(crt.x + crt.width), (int)y1, cur_dim);
+      DrawLine((int)crt.x, (int)y2, (int)(crt.x + crt.width), (int)y2, cur_dim);
+
+      float dt_s = fabsf(s->cur_x[1] - s->cur_x[0]) * (s->time_per_div_s * 10.0f);
+      float df_hz = (dt_s > 1e-6f) ? (1.0f / dt_s) : 0.0f;
+      float dv = fabsf(s->cur_y[1] - s->cur_y[0]) *
+                 (s->pairs[s->selected_pair].volts_per_div * 8.0f);
+      char cbuf[80];
+      if (dt_s >= 0.001f) {
+        snprintf(cbuf, sizeof(cbuf), "dt:%.2fms (%.1fHz) dV:%.3f",
+                 dt_s * 1000.0f, df_hz, dv);
+      } else {
+        snprintf(cbuf, sizeof(cbuf), "dt:%.0fus (%.1fHz) dV:%.3f",
+                 dt_s * 1e6f, df_hz, dv);
+      }
+      int cw = tek_measure(cbuf);
+      tek_text(cbuf, (int)(crt.x + crt.width - cw - margin),
+               (int)(crt.y + margin), g_hd_cell_h, cur_col);
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -2343,7 +2660,8 @@ static void skope_draw_hud(skope_t *s, float hud_y, float hud_h) {
                         : s->trig_mode == TRIG_NORMAL ? "NORM" : "SNGL";
   const char *view_str  = s->pairs[s->selected_pair].viz_mode == VIZ_TIME ? "TIME"
                         : s->pairs[s->selected_pair].viz_mode == VIZ_XY ? "X-Y"
-                        : "X-Y*";
+                        : s->pairs[s->selected_pair].viz_mode == VIZ_XY_ROT ? "X-Y*"
+                        : "FFT";
 
   sk_t keys[] = {
     { tmode_str,                              "T",   1               },
@@ -2437,7 +2755,11 @@ static void skope_draw_help(skope_t *s) {
     "S+RT   SCROLL NEWER",
     "",
     "-- DISPLAY --",
-    "V      VIEW STKD/OVLY/XY",
+    "V      VIEW TIME/XY/FFT",
+    "U      AC/DC COUPLE",
+    "C      CURSORS (DRAG)",
+    "M      MEASUREMENTS",
+    "S      SCREENSHOT PNG",
     "P      PHOSPHOR PERSIST",
     "SPC    PAUSE / RUN",
     "G      GRID",

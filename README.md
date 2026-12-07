@@ -1,6 +1,6 @@
 # skope2 — Tektronix-inspired audio oscilloscope
 
-Version: `0.2.0` (vendoring `sk_scope_ipc` `v0.1.0`)
+Version: `0.3.0` (vendoring `sk_scope_ipc` `v0.1.0`)
 
 ## What This Is
 

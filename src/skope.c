@@ -43,6 +43,9 @@
 #endif
 
 #include "raylib.h"
+#ifndef SKOPE_USE_EXTERNAL_SCOPE_IPC
+#define SK_SCOPE_IPC_IMPLEMENTATION
+#endif
 #include <scope-ipc.h>
 #include "atari_vector_font.h"
 #include "hd44780_font.h"

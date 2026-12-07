@@ -1,23 +1,197 @@
-#include "scope-ipc.h"
+/*
+ * sk_scope_ipc.h — Single-header lock-free shared-memory audio + event ring IPC
+ * Version: 0.1.0
+ *
+ * MIT License — Copyright (c) 2026 octetta / Joseph E. Stewart
+ *
+ * Usage:
+ *   In ONE C file:
+ *     #define SK_SCOPE_IPC_IMPLEMENTATION
+ *     #include "sk_scope_ipc.h"
+ *
+ *   In other files:
+ *     #include "sk_scope_ipc.h"
+ *
+ * Optional compile-time overrides (define before including):
+ *   SKRED_SCOPE_TRACK_MAX      (default 4)
+ *   SKRED_SCOPE_TRACK_COUNT    (default SKRED_SCOPE_TRACK_MAX + 1 = 5)
+ *   SKRED_SCOPE_CHANNELS       (default SKRED_SCOPE_TRACK_COUNT * 2 = 10)
+ *   SKRED_SCOPE_TRACK_NAME_MAX (default 33)
+ *   SK_SCOPE_BUS_TYPE          (default sk_scope_bus_t)
+ */
+
+#ifndef SK_SCOPE_IPC_H
+#define SK_SCOPE_IPC_H
+
+#define SK_SCOPE_IPC_VERSION "0.1.0"
+
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define SKRED_SCOPE_MAGIC UINT32_C(0x534B5343)
+#define SKRED_SCOPE_VERSION 3
+#ifndef SKRED_SCOPE_NAME_MAX
+#define SKRED_SCOPE_NAME_MAX 128
+#endif
+#ifndef SKRED_SCOPE_DEFAULT_NAME
+#define SKRED_SCOPE_DEFAULT_NAME "skred-scope"
+#endif
+#ifndef SKRED_SCOPE_DEFAULT_SECONDS
+#define SKRED_SCOPE_DEFAULT_SECONDS 1.0
+#endif
+#ifndef SKRED_SCOPE_TRACK_MAX
+#define SKRED_SCOPE_TRACK_MAX 4
+#endif
+#ifndef SKRED_SCOPE_TRACK_COUNT
+#define SKRED_SCOPE_TRACK_COUNT (SKRED_SCOPE_TRACK_MAX + 1)
+#endif
+#ifndef SKRED_SCOPE_CHANNELS
+#define SKRED_SCOPE_CHANNELS (SKRED_SCOPE_TRACK_COUNT * 2)
+#endif
+#ifndef SKRED_SCOPE_TRACK_NAME_MAX
+#define SKRED_SCOPE_TRACK_NAME_MAX 33
+#endif
+#define SKRED_SCOPE_ALL_CHANNELS ((UINT32_C(1) << SKRED_SCOPE_CHANNELS) - 1)
+
+#ifndef SKRED_SCOPE_EVENT_TEXT_MAX
+#define SKRED_SCOPE_EVENT_TEXT_MAX 64
+#endif
+#ifndef SKRED_SCOPE_EVENT_CAPACITY
+#define SKRED_SCOPE_EVENT_CAPACITY 1024
+#endif
+
+#ifndef SK_SCOPE_BUS_TYPE
+typedef struct {
+  float *frames;
+  int channels;
+} sk_scope_bus_t;
+#define SK_SCOPE_BUS_TYPE sk_scope_bus_t
+#endif
+
+typedef struct {
+  uint64_t frame;
+  char text[SKRED_SCOPE_EVENT_TEXT_MAX];
+} skred_scope_event_t;
+
+typedef struct {
+  uint32_t magic;
+  uint32_t version;
+  uint32_t header_bytes;
+  uint32_t sample_rate;
+  uint32_t channel_count;
+  uint32_t capacity_frames;
+  uint32_t channel_mask;
+  uint32_t track_count;
+  uint32_t track_name_bytes;
+  uint64_t generation;
+  volatile uint64_t sequence;
+  volatile uint64_t write_frame;
+  volatile uint64_t active;
+  uint32_t event_capacity;
+  volatile uint64_t event_sequence;
+  float track_volume_db[SKRED_SCOPE_TRACK_COUNT];
+  char track_name[SKRED_SCOPE_TRACK_COUNT][SKRED_SCOPE_TRACK_NAME_MAX];
+} skred_scope_header_t;
+
+#if SKRED_SCOPE_TRACK_COUNT == 5 && SKRED_SCOPE_TRACK_NAME_MAX == 33 && SKRED_SCOPE_EVENT_TEXT_MAX == 64
+_Static_assert(sizeof(skred_scope_header_t) == 280,
+               "scope IPC header layout changed");
+_Static_assert(offsetof(skred_scope_header_t, sequence) == 48,
+               "scope IPC sequence offset changed");
+#endif
+
+typedef struct {
+#if defined(_WIN32) || defined(_WIN64)
+  void *mapping_handle;
+#else
+  int fd;
+#endif
+  size_t mapping_bytes;
+  const skred_scope_header_t *header;
+  const float *frames;
+  char name[SKRED_SCOPE_NAME_MAX];
+} skred_scope_reader_t;
+
+typedef struct {
+  int active;
+  int sample_rate;
+  uint32_t channel_count;
+  uint32_t channel_mask;
+  uint32_t capacity_frames;
+  uint64_t generation;
+  uint64_t write_frame;
+  char name[SKRED_SCOPE_NAME_MAX];
+} skred_scope_status_t;
+
+int scope_ipc_init(int max_block_frames, int sample_rate);
+void scope_ipc_uninit(void);
+int scope_ipc_start(const char *name, uint32_t channel_mask,
+                    double buffer_seconds);
+int scope_ipc_stop(void);
+int scope_ipc_active(void);
+const char *scope_ipc_name(void);
+uint32_t scope_ipc_channel_mask(void);
+uint32_t scope_ipc_capacity_frames(void);
+uint64_t scope_ipc_write_frame(void);
+void scope_ipc_status(skred_scope_status_t *status);
+int scope_ipc_track_metadata_set(int track, const char *name, float volume_db);
+SK_SCOPE_BUS_TYPE *scope_ipc_begin_block(int frame_count);
+void scope_ipc_publish(const float *frames, int frame_count);
+void scope_ipc_publish_event(const char *text);
+
+int scope_ipc_reader_open(skred_scope_reader_t *reader, const char *name);
+void scope_ipc_reader_close(skred_scope_reader_t *reader);
+int scope_ipc_reader_latest(const skred_scope_reader_t *reader, float *output,
+                            uint32_t requested_frames,
+                            uint64_t *first_frame_out);
+int scope_ipc_reader_latest_events(const skred_scope_reader_t *reader,
+                                   uint64_t *last_event_sequence,
+                                   skred_scope_event_t *out_events,
+                                   uint32_t max_events);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* SK_SCOPE_IPC_H */
+
+#ifdef SK_SCOPE_IPC_IMPLEMENTATION
+#ifndef SK_SCOPE_IPC_IMPLEMENTATION_INCLUDED
+#define SK_SCOPE_IPC_IMPLEMENTATION_INCLUDED
 
 #include <errno.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
+
 #if defined(_WIN32) || defined(_WIN64)
 #include <windows.h>
+typedef CRITICAL_SECTION sk_scope_mutex_t;
+static inline void sk_scope_mutex_init(sk_scope_mutex_t *m) { InitializeCriticalSection(m); }
+static inline void sk_scope_mutex_destroy(sk_scope_mutex_t *m) { DeleteCriticalSection(m); }
+static inline void sk_scope_mutex_lock(sk_scope_mutex_t *m) { EnterCriticalSection(m); }
+static inline void sk_scope_mutex_unlock(sk_scope_mutex_t *m) { LeaveCriticalSection(m); }
 #else
 #include <fcntl.h>
+#include <pthread.h>
 #include <sched.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+typedef pthread_mutex_t sk_scope_mutex_t;
+static inline void sk_scope_mutex_init(sk_scope_mutex_t *m) { pthread_mutex_init(m, NULL); }
+static inline void sk_scope_mutex_destroy(sk_scope_mutex_t *m) { pthread_mutex_destroy(m); }
+static inline void sk_scope_mutex_lock(sk_scope_mutex_t *m) { pthread_mutex_lock(m); }
+static inline void sk_scope_mutex_unlock(sk_scope_mutex_t *m) { pthread_mutex_unlock(m); }
 #endif
 
-#include "portable_atomic.h"
-
-#define SCOPE_TRACK_VOLUME_DEFAULT (-20.0f)
+#define SCOPE_TRACK_VOLUME_DEFAULT (-6.0f)
 
 typedef struct {
   int initialized;
@@ -33,10 +207,10 @@ typedef struct {
   skred_scope_header_t *header;
   float *frames;
   float *scratch;
-  synth_record_bus_t bus;
-  atomic_int_t producer_lock;
-  atomic_int_t enabled;
-  simple_mutex_t lifecycle_mutex;
+  SK_SCOPE_BUS_TYPE bus;
+  atomic_int producer_lock;
+  atomic_int enabled;
+  sk_scope_mutex_t lifecycle_mutex;
   char name[SKRED_SCOPE_NAME_MAX];
   float track_volume_db[SKRED_SCOPE_TRACK_COUNT];
   char track_name[SKRED_SCOPE_TRACK_COUNT][SKRED_SCOPE_TRACK_NAME_MAX];
@@ -49,46 +223,6 @@ static scope_ipc_t scope_ipc = {
 };
 static uint64_t scope_generation;
 
-static uint64_t scope_atomic_load(const volatile uint64_t *value);
-static void scope_atomic_store(volatile uint64_t *value, uint64_t next);
-static void scope_ipc_track_metadata_defaults(void);
-static void scope_ipc_refresh_track_metadata_locked(void);
-
-static void scope_ipc_stop_locked(void) {
-  int expected = 0;
-  while (!atomic_compare_exchange_int(&scope_ipc.producer_lock, &expected, 1)) {
-    expected = 0;
-#if defined(_WIN32) || defined(_WIN64)
-    SwitchToThread();
-#else
-    sched_yield();
-#endif
-  }
-  atomic_store_int(&scope_ipc.enabled, 0);
-  if (scope_ipc.header) scope_atomic_store(&scope_ipc.header->active, 0);
-  if (scope_ipc.header && scope_ipc.mapping_bytes) {
-#if defined(_WIN32) || defined(_WIN64)
-    UnmapViewOfFile(scope_ipc.header);
-#else
-    munmap(scope_ipc.header, scope_ipc.mapping_bytes);
-#endif
-  }
-#if !defined(_WIN32) && !defined(_WIN64)
-  if (scope_ipc.fd >= 0) close(scope_ipc.fd);
-  if (scope_ipc.name[0]) shm_unlink(scope_ipc.name);
-  scope_ipc.fd = -1;
-#endif
-#if defined(_WIN32) || defined(_WIN64)
-  if (scope_ipc.mapping_handle) CloseHandle(scope_ipc.mapping_handle);
-  scope_ipc.mapping_handle = NULL;
-#endif
-  scope_ipc.mapping_bytes = 0;
-  scope_ipc.header = NULL;
-  scope_ipc.frames = NULL;
-  scope_ipc.name[0] = '\0';
-  atomic_store_int(&scope_ipc.producer_lock, 0);
-}
-
 static uint64_t scope_atomic_load(const volatile uint64_t *value) {
 #if defined(_WIN64)
   MemoryBarrier();
@@ -96,7 +230,7 @@ static uint64_t scope_atomic_load(const volatile uint64_t *value) {
   MemoryBarrier();
   return result;
 #elif defined(_WIN32)
-  return atomic_load_uint64((atomic_uint64_t *)value);
+  return (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)value, 0, 0);
 #else
   return __atomic_load_n(value, __ATOMIC_ACQUIRE);
 #endif
@@ -104,7 +238,7 @@ static uint64_t scope_atomic_load(const volatile uint64_t *value) {
 
 static void scope_atomic_store(volatile uint64_t *value, uint64_t next) {
 #if defined(_WIN32) || defined(_WIN64)
-  atomic_store_uint64((atomic_uint64_t *)value, next);
+  InterlockedExchange64((volatile LONG64 *)value, (LONG64)next);
 #else
   __atomic_store_n(value, next, __ATOMIC_RELEASE);
 #endif
@@ -133,12 +267,14 @@ static int scope_canonical_name(const char *name, char *output,
 static size_t scope_mapping_bytes(uint32_t capacity_frames,
                                   uint32_t channels) {
   if (capacity_frames == 0 || channels == 0) return 0;
-  if ((size_t)capacity_frames > (SIZE_MAX - sizeof(skred_scope_header_t)) /
+  if ((size_t)capacity_frames > (SIZE_MAX - sizeof(skred_scope_header_t) -
+      (size_t)SKRED_SCOPE_EVENT_CAPACITY * sizeof(skred_scope_event_t)) /
       ((size_t)channels * sizeof(float))) {
     return 0;
   }
   return sizeof(skred_scope_header_t) +
-    (size_t)capacity_frames * channels * sizeof(float) + (size_t)SKRED_SCOPE_EVENT_CAPACITY * sizeof(skred_scope_event_t);
+    (size_t)capacity_frames * channels * sizeof(float) +
+    (size_t)SKRED_SCOPE_EVENT_CAPACITY * sizeof(skred_scope_event_t);
 }
 
 static void scope_ipc_track_metadata_defaults(void) {
@@ -162,6 +298,43 @@ static void scope_ipc_refresh_track_metadata_locked(void) {
   }
 }
 
+static void scope_ipc_stop_locked(void) {
+  int expected = 0;
+  while (!atomic_compare_exchange_weak_explicit(
+           &scope_ipc.producer_lock, &expected, 1,
+           memory_order_acquire, memory_order_relaxed)) {
+    expected = 0;
+#if defined(_WIN32) || defined(_WIN64)
+    SwitchToThread();
+#else
+    sched_yield();
+#endif
+  }
+  atomic_store_explicit(&scope_ipc.enabled, 0, memory_order_release);
+  if (scope_ipc.header) scope_atomic_store(&scope_ipc.header->active, 0);
+  if (scope_ipc.header && scope_ipc.mapping_bytes) {
+#if defined(_WIN32) || defined(_WIN64)
+    UnmapViewOfFile(scope_ipc.header);
+#else
+    munmap(scope_ipc.header, scope_ipc.mapping_bytes);
+#endif
+  }
+#if !defined(_WIN32) && !defined(_WIN64)
+  if (scope_ipc.fd >= 0) close(scope_ipc.fd);
+  if (scope_ipc.name[0]) shm_unlink(scope_ipc.name);
+  scope_ipc.fd = -1;
+#endif
+#if defined(_WIN32) || defined(_WIN64)
+  if (scope_ipc.mapping_handle) CloseHandle(scope_ipc.mapping_handle);
+  scope_ipc.mapping_handle = NULL;
+#endif
+  scope_ipc.mapping_bytes = 0;
+  scope_ipc.header = NULL;
+  scope_ipc.frames = NULL;
+  scope_ipc.name[0] = '\0';
+  atomic_store_explicit(&scope_ipc.producer_lock, 0, memory_order_release);
+}
+
 int scope_ipc_init(int max_block_frames, int sample_rate) {
   if (scope_ipc.initialized) return 0;
   if (max_block_frames < 1 || sample_rate < 1) return -1;
@@ -173,23 +346,23 @@ int scope_ipc_init(int max_block_frames, int sample_rate) {
   scope_ipc.bus.frames = scope_ipc.scratch;
   scope_ipc.bus.channels = SKRED_SCOPE_CHANNELS;
   scope_ipc_track_metadata_defaults();
-  simple_mutex_init(&scope_ipc.lifecycle_mutex);
+  sk_scope_mutex_init(&scope_ipc.lifecycle_mutex);
   scope_ipc.initialized = 1;
   return 0;
 }
 
 int scope_ipc_stop(void) {
   if (!scope_ipc.initialized) return 0;
-  simple_mutex_lock(&scope_ipc.lifecycle_mutex);
+  sk_scope_mutex_lock(&scope_ipc.lifecycle_mutex);
   scope_ipc_stop_locked();
-  simple_mutex_unlock(&scope_ipc.lifecycle_mutex);
+  sk_scope_mutex_unlock(&scope_ipc.lifecycle_mutex);
   return 0;
 }
 
 void scope_ipc_uninit(void) {
   if (!scope_ipc.initialized) return;
   scope_ipc_stop();
-  simple_mutex_destroy(&scope_ipc.lifecycle_mutex);
+  sk_scope_mutex_destroy(&scope_ipc.lifecycle_mutex);
   free(scope_ipc.scratch);
   memset(&scope_ipc, 0, sizeof(scope_ipc));
 #if !defined(_WIN32) && !defined(_WIN64)
@@ -213,7 +386,7 @@ int scope_ipc_start(const char *name, uint32_t channel_mask,
   size_t mapping_bytes = scope_mapping_bytes(capacity, SKRED_SCOPE_CHANNELS);
   if (!mapping_bytes) return -1;
 
-  simple_mutex_lock(&scope_ipc.lifecycle_mutex);
+  sk_scope_mutex_lock(&scope_ipc.lifecycle_mutex);
   scope_ipc_stop_locked();
 #if defined(_WIN32) || defined(_WIN64)
   HANDLE mapping_handle = NULL;
@@ -239,27 +412,27 @@ int scope_ipc_start(const char *name, uint32_t channel_mask,
     Sleep(10);
   }
   if (!mapping_handle) {
-    simple_mutex_unlock(&scope_ipc.lifecycle_mutex);
+    sk_scope_mutex_unlock(&scope_ipc.lifecycle_mutex);
     return -1;
   }
   void *mapping = MapViewOfFile(mapping_handle, FILE_MAP_ALL_ACCESS,
                                 0, 0, mapping_bytes);
   if (!mapping) {
     CloseHandle(mapping_handle);
-    simple_mutex_unlock(&scope_ipc.lifecycle_mutex);
+    sk_scope_mutex_unlock(&scope_ipc.lifecycle_mutex);
     return -1;
   }
 #else
   shm_unlink(canonical);
   int fd = shm_open(canonical, O_CREAT | O_EXCL | O_RDWR, 0600);
   if (fd < 0) {
-    simple_mutex_unlock(&scope_ipc.lifecycle_mutex);
+    sk_scope_mutex_unlock(&scope_ipc.lifecycle_mutex);
     return -1;
   }
   if (ftruncate(fd, (off_t)mapping_bytes) != 0) {
     close(fd);
     shm_unlink(canonical);
-    simple_mutex_unlock(&scope_ipc.lifecycle_mutex);
+    sk_scope_mutex_unlock(&scope_ipc.lifecycle_mutex);
     return -1;
   }
   void *mapping = mmap(NULL, mapping_bytes, PROT_READ | PROT_WRITE,
@@ -267,7 +440,7 @@ int scope_ipc_start(const char *name, uint32_t channel_mask,
   if (mapping == MAP_FAILED) {
     close(fd);
     shm_unlink(canonical);
-    simple_mutex_unlock(&scope_ipc.lifecycle_mutex);
+    sk_scope_mutex_unlock(&scope_ipc.lifecycle_mutex);
     return -1;
   }
 #endif
@@ -279,7 +452,7 @@ int scope_ipc_start(const char *name, uint32_t channel_mask,
   scope_ipc.fd = fd;
 #endif
   scope_ipc.mapping_bytes = mapping_bytes;
-  scope_ipc.header = mapping;
+  scope_ipc.header = (skred_scope_header_t *)mapping;
   scope_ipc.frames = (float *)(scope_ipc.header + 1);
   snprintf(scope_ipc.name, sizeof(scope_ipc.name), "%s", canonical);
   scope_ipc.generation = ++scope_generation;
@@ -292,17 +465,19 @@ int scope_ipc_start(const char *name, uint32_t channel_mask,
   scope_ipc.header->capacity_frames = capacity;
   scope_ipc.header->channel_mask = channel_mask;
   scope_ipc.header->generation = scope_ipc.generation;
+  scope_ipc.header->event_capacity = SKRED_SCOPE_EVENT_CAPACITY;
   scope_ipc_refresh_track_metadata_locked();
   scope_atomic_store(&scope_ipc.header->sequence, 0);
   scope_atomic_store(&scope_ipc.header->write_frame, 0);
   scope_atomic_store(&scope_ipc.header->active, 1);
-  atomic_store_int(&scope_ipc.enabled, 1);
-  simple_mutex_unlock(&scope_ipc.lifecycle_mutex);
+  scope_atomic_store(&scope_ipc.header->event_sequence, 0);
+  atomic_store_explicit(&scope_ipc.enabled, 1, memory_order_release);
+  sk_scope_mutex_unlock(&scope_ipc.lifecycle_mutex);
   return 0;
 }
 
 int scope_ipc_active(void) {
-  return atomic_load_int(&scope_ipc.enabled);
+  return atomic_load_explicit(&scope_ipc.enabled, memory_order_acquire);
 }
 
 const char *scope_ipc_name(void) {
@@ -326,7 +501,7 @@ void scope_ipc_status(skred_scope_status_t *status) {
   if (!status) return;
   memset(status, 0, sizeof(*status));
   if (!scope_ipc.initialized) return;
-  simple_mutex_lock(&scope_ipc.lifecycle_mutex);
+  sk_scope_mutex_lock(&scope_ipc.lifecycle_mutex);
   status->active = scope_ipc_active();
   status->sample_rate = scope_ipc.sample_rate;
   status->channel_count = SKRED_SCOPE_CHANNELS;
@@ -338,7 +513,7 @@ void scope_ipc_status(skred_scope_status_t *status) {
       scope_atomic_load(&scope_ipc.header->write_frame);
   }
   snprintf(status->name, sizeof(status->name), "%s", scope_ipc.name);
-  simple_mutex_unlock(&scope_ipc.lifecycle_mutex);
+  sk_scope_mutex_unlock(&scope_ipc.lifecycle_mutex);
 }
 
 int scope_ipc_track_metadata_set(int track, const char *name,
@@ -348,24 +523,27 @@ int scope_ipc_track_metadata_set(int track, const char *name,
       !isfinite(volume_db)) {
     return -1;
   }
-  simple_mutex_lock(&scope_ipc.lifecycle_mutex);
+  sk_scope_mutex_lock(&scope_ipc.lifecycle_mutex);
   scope_ipc.track_volume_db[track] = volume_db;
   snprintf(scope_ipc.track_name[track], SKRED_SCOPE_TRACK_NAME_MAX, "%s",
            name);
   scope_ipc_refresh_track_metadata_locked();
-  simple_mutex_unlock(&scope_ipc.lifecycle_mutex);
+  sk_scope_mutex_unlock(&scope_ipc.lifecycle_mutex);
   return 0;
 }
 
-synth_record_bus_t *scope_ipc_begin_block(int frame_count) {
+SK_SCOPE_BUS_TYPE *scope_ipc_begin_block(int frame_count) {
   if (frame_count < 1 || frame_count > scope_ipc.scratch_frames) {
     return NULL;
   }
   int expected = 0;
-  if (!atomic_compare_exchange_int(&scope_ipc.producer_lock, &expected, 1))
+  if (!atomic_compare_exchange_strong_explicit(
+        &scope_ipc.producer_lock, &expected, 1,
+        memory_order_acquire, memory_order_relaxed)) {
     return NULL;
+  }
   if (!scope_ipc_active()) {
-    atomic_store_int(&scope_ipc.producer_lock, 0);
+    atomic_store_explicit(&scope_ipc.producer_lock, 0, memory_order_release);
     return NULL;
   }
   return &scope_ipc.bus;
@@ -373,7 +551,7 @@ synth_record_bus_t *scope_ipc_begin_block(int frame_count) {
 
 void scope_ipc_publish(const float *frames, int frame_count) {
   if (!scope_ipc_active() || !frames || frame_count < 1) {
-    atomic_store_int(&scope_ipc.producer_lock, 0);
+    atomic_store_explicit(&scope_ipc.producer_lock, 0, memory_order_release);
     return;
   }
   uint32_t capacity = scope_ipc.header->capacity_frames;
@@ -395,7 +573,7 @@ void scope_ipc_publish(const float *frames, int frame_count) {
 
   scope_atomic_store(&scope_ipc.header->write_frame, write_frame);
   scope_atomic_store(&scope_ipc.header->sequence, sequence + 2);
-  atomic_store_int(&scope_ipc.producer_lock, 0);
+  atomic_store_explicit(&scope_ipc.producer_lock, 0, memory_order_release);
 }
 
 int scope_ipc_reader_open(skred_scope_reader_t *reader, const char *name) {
@@ -457,16 +635,8 @@ int scope_ipc_reader_open(skred_scope_reader_t *reader, const char *name) {
     scope_ipc_reader_close(reader);
     return -1;
   }
-  reader->header = mapping;
+  reader->header = (const skred_scope_header_t *)mapping;
 #endif
-
-  if (reader->header->magic != SKRED_SCOPE_MAGIC) printf("debug: magic mismatch\n");
-  if (reader->header->version != SKRED_SCOPE_VERSION) printf("debug: version mismatch %d != %d\n", reader->header->version, SKRED_SCOPE_VERSION);
-  if (reader->header->header_bytes != sizeof(*reader->header)) printf("debug: header_bytes mismatch %d != %d\n", reader->header->header_bytes, (int)sizeof(*reader->header));
-  if (reader->header->channel_count != SKRED_SCOPE_CHANNELS) printf("debug: channel_count mismatch\n");
-  if (reader->header->track_count != SKRED_SCOPE_TRACK_COUNT) printf("debug: track_count mismatch\n");
-  if (reader->header->track_name_bytes != SKRED_SCOPE_TRACK_NAME_MAX) printf("debug: track_name_bytes mismatch\n");
-  if (scope_mapping_bytes(reader->header->capacity_frames, reader->header->channel_count) != reader->mapping_bytes) printf("debug: mapping_bytes mismatch %d != %d\n", (int)scope_mapping_bytes(reader->header->capacity_frames, reader->header->channel_count), (int)reader->mapping_bytes);
   if (reader->header->magic != SKRED_SCOPE_MAGIC ||
       reader->header->version != SKRED_SCOPE_VERSION ||
       reader->header->header_bytes != sizeof(*reader->header) ||
@@ -534,15 +704,44 @@ int scope_ipc_reader_latest(const skred_scope_reader_t *reader, float *output,
   return 0;
 }
 
+void scope_ipc_publish_event(const char *text) {
+  if (!atomic_load_explicit(&scope_ipc.enabled, memory_order_acquire) ||
+      !scope_ipc.header || !text) {
+    return;
+  }
 
-int scope_ipc_reader_latest_events(const skred_scope_reader_t *reader, uint64_t *last_event_sequence, skred_scope_event_t *out_events, uint32_t max_events) {
-  if (!reader || !reader->header) return -1;
-  uint64_t seq = reader->header->event_sequence;
-  if (*last_event_sequence >= seq) return 0; // no new events
-  
+  uint64_t seq = scope_atomic_load(&scope_ipc.header->event_sequence);
+  uint32_t cap = scope_ipc.header->event_capacity;
+  if (cap == 0) return;
+
+  skred_scope_event_t *events = (skred_scope_event_t *)(
+    (char *)scope_ipc.header +
+    sizeof(skred_scope_header_t) +
+    (size_t)scope_ipc.header->capacity_frames *
+      scope_ipc.header->channel_count * sizeof(float));
+
+  uint32_t idx = (uint32_t)(seq % cap);
+  events[idx].frame = scope_atomic_load(&scope_ipc.header->write_frame);
+  strncpy(events[idx].text, text, SKRED_SCOPE_EVENT_TEXT_MAX - 1);
+  events[idx].text[SKRED_SCOPE_EVENT_TEXT_MAX - 1] = '\0';
+
+  scope_atomic_store(&scope_ipc.header->event_sequence, seq + 1);
+}
+
+int scope_ipc_reader_latest_events(const skred_scope_reader_t *reader,
+                                   uint64_t *last_event_sequence,
+                                   skred_scope_event_t *out_events,
+                                   uint32_t max_events) {
+  if (!reader || !reader->header || !last_event_sequence || !out_events ||
+      max_events == 0) {
+    return -1;
+  }
+  uint64_t seq = scope_atomic_load(&reader->header->event_sequence);
+  if (*last_event_sequence >= seq) return 0;
+
   uint32_t cap = reader->header->event_capacity;
   if (cap == 0) return 0;
-  
+
   uint64_t start_seq = *last_event_sequence;
   if (seq - start_seq > max_events) {
     start_seq = seq - max_events;
@@ -550,16 +749,21 @@ int scope_ipc_reader_latest_events(const skred_scope_reader_t *reader, uint64_t 
   if (seq - start_seq > cap) {
     start_seq = seq - cap;
   }
-  
-  skred_scope_event_t *events = (skred_scope_event_t *)((char *)reader->header + 
-      sizeof(skred_scope_header_t) + 
-      (size_t)reader->header->capacity_frames * reader->header->channel_count * sizeof(float));
-      
+
+  const skred_scope_event_t *events = (const skred_scope_event_t *)(
+    (const char *)reader->header +
+    sizeof(skred_scope_header_t) +
+    (size_t)reader->header->capacity_frames *
+      reader->header->channel_count * sizeof(float));
+
   int count = 0;
   for (uint64_t s = start_seq; s < seq; s++) {
     out_events[count++] = events[s % cap];
   }
-  
+
   *last_event_sequence = seq;
   return count;
 }
+
+#endif /* SK_SCOPE_IPC_IMPLEMENTATION_INCLUDED */
+#endif /* SK_SCOPE_IPC_IMPLEMENTATION */

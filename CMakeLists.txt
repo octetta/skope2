@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(skope VERSION 0.1.0 LANGUAGES C)
+project(skope VERSION 0.1.1 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -80,8 +80,6 @@ set(SKOPE_SOURCES
 
 if(SKOPE_SCOPE_IPC_DIR)
   list(APPEND SKOPE_SOURCES "${SKOPE_SCOPE_IPC_DIR}/scope-ipc.c")
-else()
-  list(APPEND SKOPE_SOURCES src/scope-ipc.c)
 endif()
 
 if(APPLE)
@@ -98,6 +96,7 @@ endif()
 # ---------------------------------------------------------------------------
 
 if(SKOPE_SCOPE_IPC_DIR)
+  target_compile_definitions(skope PRIVATE SKOPE_USE_EXTERNAL_SCOPE_IPC=1)
   target_include_directories(skope PRIVATE
     ${SKOPE_SCOPE_IPC_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/compat

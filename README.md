@@ -1,6 +1,6 @@
 # skope2 — Tektronix-inspired audio oscilloscope
 
-Version: `0.4.1` (vendoring `sk_scope_ipc` `v0.1.0`, `sk_dsp` `v1.6.0`)
+Version: `0.5.0` (vendoring `sk_scope_ipc` `v0.1.0`, `sk_dsp` `v1.6.0`)
 
 ## What This Is
 
@@ -181,6 +181,8 @@ cmake .. \
 | `M`          | Toggle live `Vpp / RMS / DC / f0` readout |
 | `C`          | Toggle interactive cursors (`dt`, `1/dt`, `dV`; drag on CRT) |
 | `S`          | Save PNG screenshot (`skope-0001.png`)   |
+| `W`          | Export visible trace to CSV + 16-bit WAV |
+| `X`          | Toggle Math band (`A-B`, `A+B`, `(L-R)/2`) |
 | `P`          | Toggle phosphor persistence              |
 | `Space`      | Pause / freeze acquisition               |
 | `G`          | Toggle grid                              |
@@ -249,6 +251,7 @@ while True:
 | AUTO   | Free-run: display refreshes whenever new data arrives            |
 | NORMAL | Only draw when a valid edge crossing is detected                 |
 | SINGLE | Capture once on the next trigger, then freeze (press A to re-arm)|
+| EVENT  | Lock window to incoming `sk_scope_ipc` events (`NOTE`, `GO`, etc.) |
 
 ---
 

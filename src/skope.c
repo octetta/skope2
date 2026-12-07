@@ -199,8 +199,17 @@ typedef enum {
   TRIG_AUTO = 0,
   TRIG_NORMAL,
   TRIG_SINGLE,
+  TRIG_EVENT,
   TRIG_COUNT
 } trig_mode_t;
+
+typedef enum {
+  MATH_OFF = 0,
+  MATH_SUB,
+  MATH_ADD,
+  MATH_MS,
+  MATH_COUNT
+} math_mode_t;
 
 typedef enum {
   EDGE_RISING = 0,
@@ -257,6 +266,8 @@ typedef struct {
   uint64_t last_write_frame;
   uint64_t last_generation;
   uint64_t last_event_sequence;
+  uint64_t pending_event_frame;
+  int      has_pending_event;
   float  *scratch;
 
   // Local non-SHM source state (stdin / udp / live audio)
@@ -328,6 +339,8 @@ typedef struct {
   float        cur_y[2];
   int          drag_cursor;
   int          shot_counter;
+  int          export_counter;
+  math_mode_t  math_mode;
   Rectangle    last_crt;
   int          paused;
   int          dark_mode;       // 1 = dark (phosphor), 0 = light (paper)
@@ -1254,6 +1267,8 @@ static int skope_poll(skope_t *s) {
       int event_count = scope_ipc_reader_latest_events(
         &src->reader, &src->last_event_sequence, events, 4);
       if (event_count > 0) {
+        src->pending_event_frame = events[event_count - 1].frame;
+        src->has_pending_event   = 1;
         if (s->num_sources > 1) {
           snprintf(s->status_text, sizeof(s->status_text), "[%.10s] %s",
                    src->name, events[event_count - 1].text);
@@ -1293,8 +1308,16 @@ static int skope_poll(skope_t *s) {
     if (fetch > capacity) fetch = capacity;
 
     uint64_t visible_end = wf - s->view_offset_frames;
-    if (visible_end < oldest + fetch) visible_end = oldest + fetch;
-    if (visible_end > wf) visible_end = wf;
+    if (s->trig_mode == TRIG_EVENT && src->kind == SRC_SHM) {
+      if (!src->has_pending_event) continue;
+      uint64_t ev_end = src->pending_event_frame + (uint64_t)(src_win * 8 / 10);
+      if (ev_end < oldest + fetch) ev_end = oldest + fetch;
+      if (ev_end > wf) ev_end = wf;
+      visible_end = ev_end;
+    } else {
+      if (visible_end < oldest + fetch) visible_end = oldest + fetch;
+      if (visible_end > wf) visible_end = wf;
+    }
     uint64_t first = visible_end - fetch;
 
     int count = skope_reader_window(&src->reader, first, fetch, src->scratch);
@@ -1313,10 +1336,22 @@ static int skope_poll(skope_t *s) {
     if (count <= 0) return 0;
     int src_offset = 0, trig_idx = 0, have_trig = 0;
     float trig_fract = 0.0f;
-    if (!skope_align_source_pair(s, s->sources[0].scratch, count, win,
-                                 s->trig_pair, now, &src_offset, &trig_idx,
-                                 &trig_fract, &have_trig)) {
-      return 0;
+    if (s->trig_mode == TRIG_EVENT) {
+      if (!s->sources[0].has_pending_event) return 0;
+      s->sources[0].has_pending_event = 0;
+      uint64_t ev_f = s->sources[0].pending_event_frame;
+      int lead = (int)(0.2f * win);
+      if (ev_f >= src_first[0] + (uint64_t)lead && ev_f < src_first[0] + (uint64_t)count) {
+        trig_idx = (int)(ev_f - src_first[0]);
+        src_offset = trig_idx - lead;
+      }
+      have_trig = 1;
+    } else {
+      if (!skope_align_source_pair(s, s->sources[0].scratch, count, win,
+                                   s->trig_pair, now, &src_offset, &trig_idx,
+                                   &trig_fract, &have_trig)) {
+        return 0;
+      }
     }
     if (s->view_offset_frames == 0 &&
         (s->trig_mode == TRIG_NORMAL || s->trig_mode == TRIG_SINGLE)) {
@@ -1346,6 +1381,14 @@ static int skope_poll(skope_t *s) {
     float primary_trig_fract = 0.0f;
     int primary_have_trig = 0;
     uint64_t primary_first = src_first[0];
+
+    if (s->trig_mode == TRIG_EVENT) {
+      int any_ev = 0;
+      for (int i = 0; i < s->num_sources; i++) {
+        if (s->sources[i].has_pending_event) { any_ev = 1; s->sources[i].has_pending_event = 0; }
+      }
+      if (!any_ev) return 0;
+    }
 
     for (int slot = 0; slot < SKOPE_NUM_PAIRS; slot++) {
       int si = s->slot_source[slot];
@@ -1608,6 +1651,75 @@ static int skope_handle_input(skope_t *s) {
     snprintf(fname, sizeof(fname), "skope-%04d.png", ++s->shot_counter);
     TakeScreenshot(fname);
     snprintf(s->status_text, sizeof(s->status_text), "SAVED %.32s", fname);
+    changed = 1;
+  }
+
+  // Export trace CSV + WAV: W
+  if (IsKeyPressed(KEY_W) && s->history_head >= 0) {
+    trace_t *ct = &s->history[s->history_head];
+    if (ct->valid && ct->frame_count > 0) {
+      int id = ++s->export_counter;
+      char csv_name[64], wav_name[64];
+      snprintf(csv_name, sizeof(csv_name), "skope-%04d.csv", id);
+      snprintf(wav_name, sizeof(wav_name), "skope-%04d.wav", id);
+
+      FILE *fc = fopen(csv_name, "w");
+      if (fc) {
+        fprintf(fc, "frame");
+        for (int p = 0; p < SKOPE_NUM_PAIRS; p++) {
+          if (s->pairs[p].enabled) fprintf(fc, ",p%d_L,p%d_R", p, p);
+        }
+        fprintf(fc, "\n");
+        for (int i = 0; i < ct->frame_count; i++) {
+          fprintf(fc, "%" PRIu64, ct->first_frame + (uint64_t)i);
+          for (int p = 0; p < SKOPE_NUM_PAIRS; p++) {
+            if (s->pairs[p].enabled) {
+              fprintf(fc, ",%.6f,%.6f",
+                      ct->samples[(size_t)i * RECORD_CHANNELS + p * 2],
+                      ct->samples[(size_t)i * RECORD_CHANNELS + p * 2 + 1]);
+            }
+          }
+          fprintf(fc, "\n");
+        }
+        fclose(fc);
+      }
+
+      const skope_source_t *psrc = skope_primary_source(s);
+      uint32_t rate = psrc->connected && psrc->reader.header && psrc->reader.header->sample_rate
+        ? psrc->reader.header->sample_rate : 48000;
+      FILE *fw = fopen(wav_name, "wb");
+      if (fw) {
+        uint32_t n = (uint32_t)ct->frame_count;
+        uint32_t data_bytes = n * 2u * 2u;
+        uint32_t riff_bytes = 36u + data_bytes;
+        uint32_t byte_rate = rate * 4u;
+        uint16_t ch = 2, align = 4, bits = 16, fmt_tag = 1;
+        uint32_t fmt_sz = 16;
+        fwrite("RIFF", 1, 4, fw); fwrite(&riff_bytes, 4, 1, fw); fwrite("WAVE", 1, 4, fw);
+        fwrite("fmt ", 1, 4, fw); fwrite(&fmt_sz, 4, 1, fw); fwrite(&fmt_tag, 2, 1, fw);
+        fwrite(&ch, 2, 1, fw); fwrite(&rate, 4, 1, fw); fwrite(&byte_rate, 4, 1, fw);
+        fwrite(&align, 2, 1, fw); fwrite(&bits, 2, 1, fw);
+        fwrite("data", 1, 4, fw); fwrite(&data_bytes, 4, 1, fw);
+        int sp = s->selected_pair;
+        for (uint32_t i = 0; i < n; i++) {
+          for (int c = 0; c < 2; c++) {
+            float v = ct->samples[(size_t)i * RECORD_CHANNELS + sp * 2 + c];
+            if (v > 1.0f) v = 1.0f;
+            if (v < -1.0f) v = -1.0f;
+            int16_t s16 = (int16_t)(v * 32767.0f);
+            fwrite(&s16, 2, 1, fw);
+          }
+        }
+        fclose(fw);
+      }
+      snprintf(s->status_text, sizeof(s->status_text), "EXPORTED %.24s", wav_name);
+      changed = 1;
+    }
+  }
+
+  // Math channel toggle: X (OFF -> A-B -> A+B -> M/S)
+  if (IsKeyPressed(KEY_X)) {
+    s->math_mode = (math_mode_t)((s->math_mode + 1) % MATH_COUNT);
     changed = 1;
   }
 
@@ -2025,6 +2137,8 @@ static void skope_draw_stacked(skope_t *s, const trace_t *t,
 
   int active = 0;
   for (int p = 0; p < SKOPE_NUM_PAIRS; p++) if (s->pairs[p].enabled) active++;
+  int has_math = (s->math_mode != MATH_OFF && active >= 1);
+  if (has_math) active++;
   if (!active) return;
 
   const skope_source_t *psrc = skope_primary_source(s);
@@ -2187,6 +2301,49 @@ static void skope_draw_stacked(skope_t *s, const trace_t *t,
 
     band_idx++;
     (void)rate;
+  }
+
+  if (has_math) {
+    float band_y = plot.y + band_idx * band_h;
+    float div_h  = band_h / 8.0f;
+    DrawLine((int)plot.x, (int)band_y, (int)(plot.x + plot.width), (int)band_y, TH(s, grid_major));
+    Rectangle band = {plot.x, band_y, usable_w, band_h};
+    if (s->show_grid) skope_draw_grid(band, 10, 8, s->dpi_y, s->theme);
+
+    float vpd = s->pairs[0].volts_per_div;
+    float mid_y = band.y + band.height / 2.0f;
+    float clip_top = band.y, clip_bot = band.y + band.height;
+    float lw = fmaxf(1.0f, 1.5f * s->dpi_y);
+    Color mcol = color_alpha(TH(s, amber), alpha);
+
+    int prev_ok = 0;
+    float px = 0.0f, py = 0.0f;
+    int step = win > (int)band.width ? (win / (int)band.width) : 1;
+    if (step < 1) step = 1;
+    for (int i = 0; i < count; i += step) {
+      int idx = start + i;
+      float l0 = t->samples[(size_t)idx * RECORD_CHANNELS + 0];
+      float r0 = t->samples[(size_t)idx * RECORD_CHANNELS + 1];
+      float l1 = t->samples[(size_t)idx * RECORD_CHANNELS + 2];
+      float mv = 0.0f;
+      if (s->math_mode == MATH_SUB)      mv = l0 - l1;
+      else if (s->math_mode == MATH_ADD) mv = l0 + l1;
+      else                               mv = (l0 - r0) * 0.5f;
+      float x = band.x + (band.width * (float)i) / (float)(win > 1 ? win - 1 : 1);
+      float y = mid_y - (mv / vpd) * div_h;
+      if (y < clip_top) y = clip_top;
+      if (y > clip_bot) y = clip_bot;
+      if (prev_ok) {
+        DrawLineEx((Vector2){px, py}, (Vector2){x, y}, lw * 2.5f, color_alpha(mcol, alpha * 0.25f));
+        DrawLineEx((Vector2){px, py}, (Vector2){x, y}, lw, mcol);
+      }
+      px = x; py = y; prev_ok = 1;
+    }
+
+    const char *mlabel = s->math_mode == MATH_SUB ? "MATH:A-B"
+                       : s->math_mode == MATH_ADD ? "MATH:A+B"
+                       : "MATH:(L-R)/2";
+    tek_text(mlabel, (int)(plot.x + g_hd_cell_w), (int)(band_y + 2), g_hd_cell_h, mcol);
   }
 }
 
@@ -2351,6 +2508,8 @@ static void skope_draw_grid_layout(skope_t *s, const trace_t *t, Rectangle plot,
 
   int active = 0;
   for (int p = 0; p < SKOPE_NUM_PAIRS; p++) if (s->pairs[p].enabled) active++;
+  int has_math = (s->math_mode != MATH_OFF && active >= 1);
+  if (has_math) active++;
   if (!active) return;
 
   int cols = active <= 2 ? active : (active <= 4 ? 2 : 3);
@@ -2849,7 +3008,9 @@ static void skope_draw_hud(skope_t *s, float hud_y, float hud_h) {
   // -------------------------------------------------------------------------
   {
     const char *tmode = s->trig_mode == TRIG_AUTO   ? "AUTO"
-                      : s->trig_mode == TRIG_NORMAL ? "NORM" : "SNGL";
+                      : s->trig_mode == TRIG_NORMAL ? "NORM"
+                      : s->trig_mode == TRIG_SINGLE ? "SNGL"
+                      : "EVNT";
     const char *tedge = s->trig_edge == EDGE_RISING ? "/" : "\\";
     char tdiv[16];
     if (s->time_per_div_s >= 0.001f)
@@ -2875,7 +3036,9 @@ static void skope_draw_hud(skope_t *s, float hud_y, float hud_h) {
   // -------------------------------------------------------------------------
   typedef struct { const char *label; const char *key; int active; } sk_t;
   const char *tmode_str = s->trig_mode == TRIG_AUTO   ? "AUTO"
-                        : s->trig_mode == TRIG_NORMAL ? "NORM" : "SNGL";
+                        : s->trig_mode == TRIG_NORMAL ? "NORM"
+                        : s->trig_mode == TRIG_SINGLE ? "SNGL"
+                        : "EVNT";
   const char *view_str  = s->pairs[s->selected_pair].viz_mode == VIZ_TIME ? "TIME"
                         : s->pairs[s->selected_pair].viz_mode == VIZ_XY ? "X-Y"
                         : s->pairs[s->selected_pair].viz_mode == VIZ_XY_ROT ? "X-Y*"
@@ -2958,7 +3121,7 @@ static void skope_draw_help(skope_t *s) {
     ",.     VERT POSITION",
     "",
     "-- TRIGGER --",
-    "T      MODE AUTO/NORM/SNGL",
+    "T      MODE AUTO/NORM/SNGL/EVNT",
     "E      EDGE RISE/FALL",
     "I      TRIG IND/LNK",
     "F1-F5  TRIG SOURCE",
@@ -2978,6 +3141,8 @@ static void skope_draw_help(skope_t *s) {
     "C      CURSORS (DRAG)",
     "M      MEASUREMENTS",
     "S      SCREENSHOT PNG",
+    "W      EXPORT CSV+WAV",
+    "X      MATH A-B/A+B/L-R",
     "P      PHOSPHOR PERSIST",
     "SPC    PAUSE / RUN",
     "G      GRID",

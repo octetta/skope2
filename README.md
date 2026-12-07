@@ -168,14 +168,19 @@ cmake .. \
 | `↑` / `↓`    | Adjust trigger level (hold Shift = ×5 step)   |
 | `A`            | Re-arm single-shot trigger                    |
 | `H` / `⇧H`   | Increase / decrease holdoff (1 ms steps)      |
+| `I`          | Toggle Independent (`IND`) / Linked (`LNK`) trigger |
 
-### Time / View
+### Time / View / Bench Tools
 
 | Key          | Action                                   |
 |--------------|------------------------------------------|
 | `←` / `→`  | Time/div ×0.5 / ×2 (50 µs – 1 s range) |
 | `⇧←` / `⇧→` | Scroll older / newer within the IPC buffer |
-| `V`          | Cycle STACKED → OVERLAY → LISSAJOUS view |
+| `V` / `⇧V`   | Cycle pair viz (`TIME`/`X-Y`/`X-Y*`/`FFT`) / layout (`STACKED`/`OVERLAY`/`GRID`) |
+| `U`          | Toggle AC / DC coupling on selected pair |
+| `M`          | Toggle live `Vpp / RMS / DC / f0` readout |
+| `C`          | Toggle interactive cursors (`dt`, `1/dt`, `dV`; drag on CRT) |
+| `S`          | Save PNG screenshot (`skope-0001.png`)   |
 | `P`          | Toggle phosphor persistence              |
 | `Space`      | Pause / freeze acquisition               |
 | `G`          | Toggle grid                              |
@@ -185,6 +190,55 @@ cmake .. \
 | `R`          | Reset all scales and positions           |
 | `/`          | Toggle keyboard help overlay             |
 | `Q`          | Quit                                     |
+
+---
+
+## Input Source Examples
+
+### 1. Live Audio Capture (Mic / Line-In)
+```sh
+./build/skope --audio --rate 48000 --ch 2
+```
+
+### 2. Raw Float32 Stdin Pipe (`ffmpeg` / `python3` / CLI DSP)
+```sh
+# Decode any audio file to 48 kHz stereo float32 and pipe into skope2
+ffmpeg -re -i song.wav -f f32le -ac 2 -ar 48000 - | ./build/skope --stdin --rate 48000 --ch 2
+
+# Generate a quick 440 Hz sine test tone from Python
+python3 -c 'import math, struct, sys, time
+sr = 48000; ph = 0.0; inc = 2*math.pi*440.0/sr
+while True:
+    buf = bytearray()
+    for _ in range(512):
+        buf += struct.pack("<f", 0.5 * math.sin(ph))
+        ph += inc
+    sys.stdout.buffer.write(buf); sys.stdout.buffer.flush()
+    time.sleep(512/sr)
+' | ./build/skope --stdin --rate 48000 --ch 1
+```
+
+### 3. Raw Float32 UDP Stream (Embedded / Remote Telemetry)
+```sh
+./build/skope --udp 9000 --rate 48000 --ch 1
+```
+Send little-endian interleaved `float32` packets to UDP port `9000`:
+```sh
+python3 -c 'import math, socket, struct, time
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sr = 48000; ph = 0.0; inc = 2*math.pi*220.0/sr
+while True:
+    pkt = b"".join(struct.pack("<f", 0.6*math.sin(ph + i*inc)) for i in range(256))
+    ph += 256 * inc
+    sock.sendto(pkt, ("127.0.0.1", 9000))
+    time.sleep(256/sr)
+'
+```
+
+### 4. Multi-Source Shared Memory (`sk3` + `voder2k` Side-by-Side)
+```sh
+./build/skope skred-scope:0 voder2k-scope
+```
 
 ---
 
@@ -222,6 +276,11 @@ Left is drawn solid, right is dimmer, and the fill shows stereo spread.
 pairs are shown as cells, which is useful for checking mono compatibility,
 stereo imaging, and mid/side balance.
 
+**FFT** — 1024-pt Hann-windowed radix-2 spectrum plotted on a log-frequency
+axis (`20 Hz`–Nyquist, with `100 Hz / 1 kHz / 10 kHz` markers) in P31 phosphor.
+Press `V` on any selected pair to switch that band between `TIME`, `X-Y`,
+`X-Y*`, and `FFT`.
+
 ---
 
 ## Persistence (phosphor)
@@ -235,12 +294,11 @@ scope and is useful for revealing transient irregularities or jitter.
 
 ## CPU / refresh strategy
 
-skope does *not* run a fixed-rate render loop when audio is not
-changing. The main loop polls `write_frame` in the shared memory header;
-if it has not advanced since the last check, the loop sleeps ~33 ms and
-skips the draw call entirely. When audio flows, it renders at up to 60 fps
-(VSYNC-limited). This means CPU use drops essentially to zero when skred
-is idle or skope is paused.
+`skope` is designed not to compete with real-time audio playback elsewhere:
+- **30 Hz render cap + idle sleep**: the main loop polls `write_frame` every `5 ms` and only redraws when new samples arrive (capped at `30 Hz`). When audio is silent or paused, CPU drops near `0%`.
+- **`--stdin`**: blocks in kernel `fread()` on a reader thread (`0%` CPU when no pipe data arrives).
+- **`--udp`**: non-blocking `recvfrom()` capped at 32 datagrams per poll tick.
+- **`--audio`**: capture callback copies frames and bumps `write_frame` lock-free with zero allocations or mutexes.
 
 ---
 

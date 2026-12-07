@@ -34,6 +34,7 @@ run: build
 version:
 	@echo "skope2: $(VERSION)"
 	@echo "sk_scope_ipc: $$(cat src/vendor/sk_scope_ipc/VERSION 2>/dev/null || echo unknown)"
+	@echo "sk_dsp: $$(cat src/vendor/sk_dsp/VERSION 2>/dev/null || echo unknown)"
 
 clean:
 	rm -rf $(BUILD_DIR)

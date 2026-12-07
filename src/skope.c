@@ -60,6 +60,7 @@
 #define SK_SCOPE_IPC_IMPLEMENTATION
 #endif
 #include <scope-ipc.h>
+#include "vendor/sk_dsp/sk_dsp.h"
 #include "atari_vector_font.h"
 #include "hd44780_font.h"
 
@@ -1784,79 +1785,9 @@ static void skope_compute_pair_stats(const float *samples, int start, int count,
                                      int p, int ac_coupled, uint32_t rate,
                                      float *vpp_out, float *rms_out,
                                      float *dc_out, float *f0_out) {
-  *vpp_out = 0.0f; *rms_out = 0.0f; *dc_out = 0.0f; *f0_out = 0.0f;
-  if (!samples || count < 2) return;
-  int ch = p * 2;
-  double sum = 0.0;
-  for (int i = 0; i < count; i++) {
-    sum += samples[(size_t)(start + i) * RECORD_CHANNELS + ch];
-  }
-  float mean = (float)(sum / (double)count);
-  float mn = 1e9f, mx = -1e9f;
-  double sq = 0.0;
-  for (int i = 0; i < count; i++) {
-    float v = samples[(size_t)(start + i) * RECORD_CHANNELS + ch];
-    if (ac_coupled) v -= mean;
-    if (v < mn) mn = v;
-    if (v > mx) mx = v;
-    sq += (double)v * (double)v;
-  }
-  *dc_out  = mean;
-  *vpp_out = mx - mn;
-  *rms_out = (float)sqrt(sq / (double)count);
-
-  if (rate > 0 && (*vpp_out) > 0.002f) {
-    float lpf = samples[(size_t)start * RECORD_CHANNELS + ch] - mean;
-    float hyst = fmaxf(0.001f, (*vpp_out) * 0.08f);
-    int armed = (lpf < -hyst);
-    int first_zc = -1, last_zc = -1, zc_count = 0;
-    for (int i = 1; i < count; i++) {
-      float cur = samples[(size_t)(start + i) * RECORD_CHANNELS + ch] - mean;
-      float prev_lpf = lpf;
-      lpf += 0.12f * (cur - lpf);
-      if (lpf < -hyst) armed = 1;
-      if (armed && prev_lpf <= 0.0f && lpf >= 0.0f) {
-        if (first_zc < 0) first_zc = i;
-        last_zc = i;
-        zc_count++;
-        armed = 0;
-      }
-    }
-    if (zc_count >= 2 && last_zc > first_zc) {
-      float avg_period = (float)(last_zc - first_zc) / (float)(zc_count - 1);
-      *f0_out = (float)rate / avg_period;
-    }
-  }
-}
-
-static void skope_fft(float *re, float *im, int n) {
-  for (int i = 1, j = 0; i < n; i++) {
-    int bit = n >> 1;
-    for (; j & bit; bit >>= 1) j ^= bit;
-    j ^= bit;
-    if (i < j) {
-      float tr = re[i]; re[i] = re[j]; re[j] = tr;
-      float ti = im[i]; im[i] = im[j]; im[j] = ti;
-    }
-  }
-  for (int len = 2; len <= n; len <<= 1) {
-    float ang = -2.0f * 3.14159265358979f / (float)len;
-    float wlen_r = cosf(ang), wlen_i = sinf(ang);
-    for (int i = 0; i < n; i += len) {
-      float wr = 1.0f, wi = 0.0f;
-      int half = len >> 1;
-      for (int j = 0; j < half; j++) {
-        float ur = re[i + j], ui = im[i + j];
-        float vr = re[i + j + half] * wr - im[i + j + half] * wi;
-        float vi = re[i + j + half] * wi + im[i + j + half] * wr;
-        re[i + j]        = ur + vr; im[i + j]        = ui + vi;
-        re[i + j + half] = ur - vr; im[i + j + half] = ui - vi;
-        float nwr = wr * wlen_r - wi * wlen_i;
-        wi = wr * wlen_i + wi * wlen_r;
-        wr = nwr;
-      }
-    }
-  }
+  sk_signal_stats(samples + (size_t)start * RECORD_CHANNELS, count,
+                  RECORD_CHANNELS, p * 2, ac_coupled, (float)rate,
+                  vpp_out, rms_out, dc_out, f0_out);
 }
 
 static void draw_fft_cell(skope_t *s, const trace_t *t, Rectangle band,
@@ -1870,7 +1801,7 @@ static void draw_fft_cell(skope_t *s, const trace_t *t, Rectangle band,
   while (nfft > t->frame_count && nfft > 64) nfft >>= 1;
   if (t->frame_count < 64) return;
 
-  float re[1024], im[1024];
+  sk_cplx_t fft_buf[1024];
   int start = t->frame_count - nfft;
   int ch = p * 2;
   double mean = 0.0;
@@ -1879,12 +1810,11 @@ static void draw_fft_cell(skope_t *s, const trace_t *t, Rectangle band,
   }
   mean /= (double)nfft;
   for (int i = 0; i < nfft; i++) {
-    float hann = 0.5f * (1.0f - cosf(2.0f * 3.14159265358979f * (float)i / (float)(nfft - 1)));
     float v = t->samples[(size_t)(start + i) * RECORD_CHANNELS + ch] - (float)mean;
-    re[i] = v * hann;
-    im[i] = 0.0f;
+    fft_buf[i].re = v * sk_hann_window(i, nfft);
+    fft_buf[i].im = 0.0f;
   }
-  skope_fft(re, im, nfft);
+  sk_fft_radix2(fft_buf, nfft, 0);
 
   Color col = color_alpha(kPairColor[p], alpha);
   Color col_fill = pair_color_fill(p, (unsigned char)(45 * alpha));
@@ -1915,7 +1845,8 @@ static void draw_fft_cell(skope_t *s, const trace_t *t, Rectangle band,
     int b = (int)((freq * (float)nfft) / (float)rate + 0.5f);
     if (b < 1) b = 1;
     if (b >= bins) b = bins - 1;
-    float mag = sqrtf(re[b] * re[b] + im[b] * im[b]) * (2.0f / (float)nfft);
+    float mag = sqrtf(fft_buf[b].re * fft_buf[b].re +
+                      fft_buf[b].im * fft_buf[b].im) * (2.0f / (float)nfft);
     float db = 20.0f * log10f(mag + 1e-6f);
     if (db < -80.0f) db = -80.0f;
     if (db > 0.0f)   db = 0.0f;

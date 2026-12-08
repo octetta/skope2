@@ -1930,7 +1930,7 @@ static void draw_fft_cell(skope_t *s, const trace_t *t, Rectangle band,
 
   Color col = color_alpha(kPairColor[p], alpha);
   Color col_fill = pair_color_fill(p, (unsigned char)(45 * alpha));
-  float lw = fmaxf(1.0f, 1.5f * s->dpi_y);
+  float lw = fmaxf(1.8f, 2.2f * s->dpi_y);
 
   float fmin = 20.0f;
   float fmax = (float)rate * 0.5f;
@@ -2003,7 +2003,8 @@ static void draw_pair_waveforms(Rectangle band,
   Color col_r    = color_alpha(pair_color_r(p), alpha);
   // Fill between L and R: use pair color at low alpha
   Color col_fill = pair_color_fill(p, (unsigned char)(38 * alpha));
-  float lw = fmaxf(1.0f, 1.5f * dpi_scale);
+  float lw = fmaxf(2.0f, 2.5f * dpi_scale);
+  float lw_r = fmaxf(1.5f, lw * 0.72f);
 
   // We draw filled triangles between successive (x, yL, yR) samples.
   // To avoid per-pixel triangle calls, we use DrawTriangle for each pair
@@ -2011,11 +2012,21 @@ static void draw_pair_waveforms(Rectangle band,
   // is immediately visible as the ribbon width.
   int n = win;
   if (n > (int)(band.width * 1.5f) && band.width >= 4.0f) {
-    // Min/max envelope per pixel column when zoomed out to prevent aliasing shimmer
+    // Min/max envelope per 1px column when zoomed out:
+    // Use 1px-wide vertical spans (extended vertically by half-stroke) so
+    // adjacent columns tile without horizontal overdraw/alpha buildup, and
+    // bridge vertical gaps between adjacent columns on fast transients.
     int cols = (int)band.width;
     if (cols < 2) cols = 2;
     float clip_top = band.y, clip_bot = band.y + band.height;
     #define CLIP(y) ((y) < clip_top ? clip_top : (y) > clip_bot ? clip_bot : (y))
+    float half_lw   = lw * 0.5f;
+    float half_lw_r = lw_r * 0.5f;
+    float half_glow = lw * 1.35f;
+    float prev_lt = 0.0f, prev_lb = 0.0f;
+    float prev_rt = 0.0f, prev_rb = 0.0f;
+    int has_prev_col = 0;
+
     for (int col = 0; col < cols; col++) {
       int i0 = (int)(((int64_t)col * n) / cols);
       int i1 = (int)(((int64_t)(col + 1) * n) / cols);
@@ -2039,67 +2050,109 @@ static void draw_pair_waveforms(Rectangle band,
       float y_l_bot = CLIP(mid_y - off_px - (min_l / vpd) * div_h);
       float y_r_top = CLIP(mid_y - off_px - (max_r / vpd) * div_h);
       float y_r_bot = CLIP(mid_y - off_px - (min_r / vpd) * div_h);
-      if (y_l_bot - y_l_top < 1.0f) { y_l_top -= 0.5f; y_l_bot += 0.5f; }
-      if (y_r_bot - y_r_top < 1.0f) { y_r_top -= 0.5f; y_r_bot += 0.5f; }
+
+      if (has_prev_col) {
+        if (y_l_top > prev_lb) y_l_top = prev_lb;
+        if (y_l_bot < prev_lt) y_l_bot = prev_lt;
+        if (y_r_top > prev_rb) y_r_top = prev_rb;
+        if (y_r_bot < prev_rt) y_r_bot = prev_rt;
+      }
+      prev_lt = y_l_top; prev_lb = y_l_bot;
+      prev_rt = y_r_top; prev_rb = y_r_bot;
+      has_prev_col = 1;
 
       if (col_fill.a > 0) {
         float ft = fminf(y_l_top, y_r_top);
         float fb = fmaxf(y_l_bot, y_r_bot);
         DrawLineEx((Vector2){x, ft}, (Vector2){x, fb}, 1.0f, col_fill);
       }
-      DrawLineEx((Vector2){x, y_l_top}, (Vector2){x, y_l_bot}, lw * 2.0f, color_alpha(col_l, alpha * 0.25f));
-      DrawLineEx((Vector2){x, y_l_top}, (Vector2){x, y_l_bot}, lw, col_l);
-      DrawLineEx((Vector2){x, y_r_top}, (Vector2){x, y_r_bot}, fmaxf(1.0f, lw * 0.7f), col_r);
+
+      // Glow pass (1px wide, vertically expanded)
+      DrawLineEx((Vector2){x, CLIP(y_l_top - half_glow)},
+                 (Vector2){x, CLIP(y_l_bot + half_glow)},
+                 1.0f, color_alpha(col_l, alpha * 0.28f));
+      // Core R first, then bright L on top so mono signals form one solid beam
+      DrawLineEx((Vector2){x, CLIP(y_r_top - half_lw_r)},
+                 (Vector2){x, CLIP(y_r_bot + half_lw_r)},
+                 1.0f, col_r);
+      DrawLineEx((Vector2){x, CLIP(y_l_top - half_lw)},
+                 (Vector2){x, CLIP(y_l_bot + half_lw)},
+                 1.0f, col_l);
     }
     #undef CLIP
     return;
   }
 
+  float clip_top = band.y, clip_bot = band.y + band.height;
+  #define CLIP(y) ((y) < clip_top ? clip_top : (y) > clip_bot ? clip_bot : (y))
+  float denom = (float)(win > 1 ? win - 1 : 1);
+
+  // Pass 1: stereo ribbon fill
+  if (col_fill.a > 0) {
+    for (int i = 0; i < n - 1; i++) {
+      int s0 = start + i, s1 = start + i + 1;
+      float fl0 = (i < count)     ? samples[(size_t)s0 * RECORD_CHANNELS + chl] - dc_l : 0.0f;
+      float fr0 = (i < count)     ? samples[(size_t)s0 * RECORD_CHANNELS + chr] - dc_r : 0.0f;
+      float fl1 = (i + 1 < count) ? samples[(size_t)s1 * RECORD_CHANNELS + chl] - dc_l : 0.0f;
+      float fr1 = (i + 1 < count) ? samples[(size_t)s1 * RECORD_CHANNELS + chr] - dc_r : 0.0f;
+      float x0 = band.x + (band.width * ((float)i - fract_offset))       / denom;
+      float x1 = band.x + (band.width * ((float)(i + 1) - fract_offset)) / denom;
+      float yl0 = CLIP(mid_y - off_px - (fl0 / vpd) * div_h);
+      float yr0 = CLIP(mid_y - off_px - (fr0 / vpd) * div_h);
+      float yl1 = CLIP(mid_y - off_px - (fl1 / vpd) * div_h);
+      float yr1 = CLIP(mid_y - off_px - (fr1 / vpd) * div_h);
+      DrawTriangle((Vector2){x0, yl0}, (Vector2){x1, yl1}, (Vector2){x0, yr0}, col_fill);
+      DrawTriangle((Vector2){x1, yl1}, (Vector2){x1, yr1}, (Vector2){x0, yr0}, col_fill);
+    }
+  }
+
+  // Pass 2: phosphor glow (drawn behind core passes so glow never paints over core)
+  Color glow_l = color_alpha(col_l, alpha * 0.24f);
+  Color glow_r = color_alpha(col_r, alpha * 0.20f);
   for (int i = 0; i < n - 1; i++) {
     int s0 = start + i, s1 = start + i + 1;
-    float fl0 = 0.0f, fr0 = 0.0f, fl1 = 0.0f, fr1 = 0.0f;
-    if (i < count) {
-      fl0 = samples[(size_t)s0 * RECORD_CHANNELS + chl] - dc_l;
-      fr0 = samples[(size_t)s0 * RECORD_CHANNELS + chr] - dc_r;
-    }
-    if (i + 1 < count) {
-      fl1 = samples[(size_t)s1 * RECORD_CHANNELS + chl] - dc_l;
-      fr1 = samples[(size_t)s1 * RECORD_CHANNELS + chr] - dc_r;
-    }
-
-    float x0 = band.x + (band.width * ((float)i - fract_offset))     / (float)(win > 1 ? win - 1 : 1);
-    float x1 = band.x + (band.width * ((float)(i+1) - fract_offset)) / (float)(win > 1 ? win - 1 : 1);
-
-    float yl0 = mid_y - off_px - (fl0 / vpd) * div_h;
-    float yr0 = mid_y - off_px - (fr0 / vpd) * div_h;
-    float yl1 = mid_y - off_px - (fl1 / vpd) * div_h;
-    float yr1 = mid_y - off_px - (fr1 / vpd) * div_h;
-
-    // Clip to band
-    float clip_top = band.y, clip_bot = band.y + band.height;
-    #define CLIP(y) ((y) < clip_top ? clip_top : (y) > clip_bot ? clip_bot : (y))
-    yl0 = CLIP(yl0); yr0 = CLIP(yr0);
-    yl1 = CLIP(yl1); yr1 = CLIP(yr1);
-    #undef CLIP
-
-    // Fill quad as two triangles (L and R define the ribbon)
-    // Winding must be counter-clockwise for raylib DrawTriangle
-    if (col_fill.a > 0) {
-      // Triangle 1: (x0,yL0), (x0,yR0), (x1,yL1)
-      DrawTriangle((Vector2){x0, yl0}, (Vector2){x1, yl1},
-                   (Vector2){x0, yr0}, col_fill);
-      // Triangle 2: (x1,yL1), (x0,yR0), (x1,yR1)
-      DrawTriangle((Vector2){x1, yl1}, (Vector2){x1, yr1},
-                   (Vector2){x0, yr0}, col_fill);
-    }
-
-    // Analog-style glow pass
-    DrawLineEx((Vector2){x0, yl0}, (Vector2){x1, yl1}, lw * 3.0f, color_alpha(col_l, alpha * 0.25f));
-    DrawLineEx((Vector2){x0, yr0}, (Vector2){x1, yr1}, fmaxf(1.0f, lw * 2.0f), color_alpha(col_r, alpha * 0.25f));
-    // Core line pass
-    DrawLineEx((Vector2){x0, yl0}, (Vector2){x1, yl1}, lw, col_l);
-    DrawLineEx((Vector2){x0, yr0}, (Vector2){x1, yr1}, fmaxf(1.0f, lw * 0.7f), col_r);
+    float fl0 = (i < count)     ? samples[(size_t)s0 * RECORD_CHANNELS + chl] - dc_l : 0.0f;
+    float fr0 = (i < count)     ? samples[(size_t)s0 * RECORD_CHANNELS + chr] - dc_r : 0.0f;
+    float fl1 = (i + 1 < count) ? samples[(size_t)s1 * RECORD_CHANNELS + chl] - dc_l : 0.0f;
+    float fr1 = (i + 1 < count) ? samples[(size_t)s1 * RECORD_CHANNELS + chr] - dc_r : 0.0f;
+    float x0 = band.x + (band.width * ((float)i - fract_offset))       / denom;
+    float x1 = band.x + (band.width * ((float)(i + 1) - fract_offset)) / denom;
+    float yl0 = CLIP(mid_y - off_px - (fl0 / vpd) * div_h);
+    float yr0 = CLIP(mid_y - off_px - (fr0 / vpd) * div_h);
+    float yl1 = CLIP(mid_y - off_px - (fl1 / vpd) * div_h);
+    float yr1 = CLIP(mid_y - off_px - (fr1 / vpd) * div_h);
+    DrawLineEx((Vector2){x0, yl0}, (Vector2){x1, yl1}, lw * 2.6f, glow_l);
+    DrawLineEx((Vector2){x0, yr0}, (Vector2){x1, yr1}, fmaxf(1.5f, lw * 1.9f), glow_r);
   }
+
+  // Pass 3: R core first, then bright L core on top (clean beam when mono,
+  // clear L/R separation when stereo)
+  float rad_r = lw_r * 0.5f;
+  for (int i = 0; i < n - 1; i++) {
+    int s0 = start + i, s1 = start + i + 1;
+    float fr0 = (i < count)     ? samples[(size_t)s0 * RECORD_CHANNELS + chr] - dc_r : 0.0f;
+    float fr1 = (i + 1 < count) ? samples[(size_t)s1 * RECORD_CHANNELS + chr] - dc_r : 0.0f;
+    float x0 = band.x + (band.width * ((float)i - fract_offset))       / denom;
+    float x1 = band.x + (band.width * ((float)(i + 1) - fract_offset)) / denom;
+    float yr0 = CLIP(mid_y - off_px - (fr0 / vpd) * div_h);
+    float yr1 = CLIP(mid_y - off_px - (fr1 / vpd) * div_h);
+    DrawLineEx((Vector2){x0, yr0}, (Vector2){x1, yr1}, lw_r, col_r);
+    if (i > 0) DrawCircleV((Vector2){x0, yr0}, rad_r, col_r);
+  }
+
+  float rad_l = lw * 0.5f;
+  for (int i = 0; i < n - 1; i++) {
+    int s0 = start + i, s1 = start + i + 1;
+    float fl0 = (i < count)     ? samples[(size_t)s0 * RECORD_CHANNELS + chl] - dc_l : 0.0f;
+    float fl1 = (i + 1 < count) ? samples[(size_t)s1 * RECORD_CHANNELS + chl] - dc_l : 0.0f;
+    float x0 = band.x + (band.width * ((float)i - fract_offset))       / denom;
+    float x1 = band.x + (band.width * ((float)(i + 1) - fract_offset)) / denom;
+    float yl0 = CLIP(mid_y - off_px - (fl0 / vpd) * div_h);
+    float yl1 = CLIP(mid_y - off_px - (fl1 / vpd) * div_h);
+    DrawLineEx((Vector2){x0, yl0}, (Vector2){x1, yl1}, lw, col_l);
+    if (i > 0) DrawCircleV((Vector2){x0, yl0}, rad_l, col_l);
+  }
+  #undef CLIP
 }
 
 // tek_text / tek_measure — draw and measure text using the selected scope
@@ -2205,45 +2258,70 @@ static void skope_draw_stacked(skope_t *s, const trace_t *t,
     float mkr_sz = (float)(fh);
     int row0_y = (int)(band_y + 2);
     const char *pname = skope_pair_name(s, p);
-    
+    int left_x = (int)(plot.x + (s->pairs[p].viz_mode == VIZ_TIME ? mkr_sz + fw : 2));
+    int lbl_w = tek_measure(pname);
+
     if (s->pairs[p].viz_mode == VIZ_TIME) {
       float dc_y = band_y + band_h / 2.0f - s->pairs[p].offset_div * div_h;
       dc_y = fmaxf(band_y + 2, fminf(band_y + band_h - 2, dc_y));
-      
       tek_channel_marker(plot.x + mkr_sz + 2, dc_y, mkr_sz, lcol);
-      
-      tek_text(pname, (int)(plot.x + mkr_sz + fw), row0_y, fh, lcol);
-      int lbl_w = tek_measure(pname);
-      int leg_x = (int)(plot.x + mkr_sz + fw) + lbl_w + fw;
-      tek_text("L", leg_x,            row0_y, fh, lcol);
-      tek_text("R", leg_x + fw * 2,   row0_y, fh, rcol);
-      if (s->pairs[p].ac_coupled) {
-        tek_text("AC", leg_x + fw * 4, row0_y, fh, TH(s, amber));
-      }
-    } else {
-      tek_text(pname, (int)(plot.x + 2), row0_y, fh, lcol);
     }
+    tek_text(pname, left_x, row0_y, fh, lcol);
 
-    // Scale annotation — right-aligned in the usable band width.
-    // We don't know the physical unit (V, dBu, etc.) — skred hasn't
-    // told us. Show the raw normalised scale factor plus its dBFS
-    // equivalent (20*log10(vpd)). Forward-compatible: when skred
-    // sends units, replace the format string here.
-    char scale_str[32];
+    // Scale annotation — right-aligned in usable_w, progressively shortened on narrow bands
+    char scale_str[32] = "";
     float dbfs = (vpd > 0.0f) ? 20.0f * log10f(vpd) : -99.0f;
     if (dbfs < -99.0f) dbfs = -99.0f;
     float track_db = skope_pair_db(s, p);
-    if (isfinite(track_db))
-      snprintf(scale_str, sizeof(scale_str), "VOL%+.0fdB %.2f/D",
-               track_db, vpd);
-    else
-      snprintf(scale_str, sizeof(scale_str), "%.2f/D(%.0fdB)", vpd, dbfs);
-    int vw = tek_measure(scale_str);
-    tek_text(scale_str, (int)(band.x + usable_w - vw - fw),
-             row0_y, fh, color_alpha(TH(s, p31_mid), alpha));
+    int left_min_end = left_x + lbl_w + fw;
+    int right_limit = (int)(band.x + usable_w - fw);
+    int avail_scale = right_limit - left_min_end;
 
-    // Row 1: correlation value — only if band is tall enough for two rows
-    if (s->pairs[p].viz_mode == VIZ_TIME && band_h >= (float)(fh * 2 + 6)) {
+    const char *scale_candidates[2] = {NULL, NULL};
+    char scale_full[32], scale_short[32];
+    if (isfinite(track_db)) {
+      snprintf(scale_full,  sizeof(scale_full),  "VOL%+.0fdB %.2f/D", track_db, vpd);
+      snprintf(scale_short, sizeof(scale_short), "%+.0fdB %.2f/D",    track_db, vpd);
+    } else {
+      snprintf(scale_full,  sizeof(scale_full),  "%.2f/D(%.0fdB)", vpd, dbfs);
+      snprintf(scale_short, sizeof(scale_short), "%.2f/D", vpd);
+    }
+    scale_candidates[0] = scale_full;
+    scale_candidates[1] = scale_short;
+
+    int vw = 0;
+    for (int ci = 0; ci < 2; ci++) {
+      int cw = tek_measure(scale_candidates[ci]);
+      if (cw <= avail_scale) {
+        snprintf(scale_str, sizeof(scale_str), "%s", scale_candidates[ci]);
+        vw = cw;
+        break;
+      }
+    }
+    int scale_x = right_limit - vw;
+    if (scale_str[0]) {
+      tek_text(scale_str, scale_x, row0_y, fh, color_alpha(TH(s, p31_mid), alpha));
+    } else {
+      scale_x = right_limit;
+    }
+
+    // L / R / AC badges — only draw what fits before the scale annotation
+    if (s->pairs[p].viz_mode == VIZ_TIME) {
+      int leg_x = left_x + lbl_w + fw;
+      if (leg_x + fw * 3 + fw <= scale_x) {
+        tek_text("L", leg_x,          row0_y, fh, lcol);
+        tek_text("R", leg_x + fw * 2, row0_y, fh, rcol);
+        leg_x += fw * 4;
+      }
+      if (s->pairs[p].ac_coupled && leg_x + fw * 2 + fw <= scale_x) {
+        tek_text("AC", leg_x, row0_y, fh, TH(s, amber));
+      }
+    }
+
+    // Row 1: correlation value — only if band is tall AND wide enough
+    if (s->pairs[p].viz_mode == VIZ_TIME &&
+        band_h >= (float)(fh * 2 + 8) &&
+        usable_w >= (float)(fw * 18)) {
       int row1_y = row0_y + fh + 2;
       float corr = stereo_correlation(t->samples, start, count, p);
       char corr_str[24];
@@ -2253,8 +2331,7 @@ static void skope_draw_stacked(skope_t *s, const trace_t *t,
         : corr >= 0.0f
           ? color_alpha(TH(s, amber), alpha)
           : color_alpha((Color){220, 80, 60, 255}, alpha);
-      tek_text(corr_str, (int)(plot.x + mkr_sz + fw),
-               row1_y, fh, corr_col);
+      tek_text(corr_str, left_x, row1_y, fh, corr_col);
     }
 
     // Correlation meter bar on the right edge
@@ -2313,7 +2390,7 @@ static void skope_draw_stacked(skope_t *s, const trace_t *t,
     float vpd = s->pairs[0].volts_per_div;
     float mid_y = band.y + band.height / 2.0f;
     float clip_top = band.y, clip_bot = band.y + band.height;
-    float lw = fmaxf(1.0f, 1.5f * s->dpi_y);
+    float lw = fmaxf(2.0f, 2.3f * s->dpi_y);
     Color mcol = color_alpha(TH(s, amber), alpha);
 
     int prev_ok = 0;
@@ -2433,7 +2510,7 @@ static void draw_lissajous_cell(skope_t *s, const trace_t *t,
 
   Color col  = color_alpha(kPairColor[p], alpha * 0.85f);
   Color dotc = color_alpha(kPairColor[p], alpha);
-  float lw   = fmaxf(1.0f, s->dpi_y);
+  float lw   = fmaxf(1.6f, 2.0f * s->dpi_y);
 
   Vector2 prev = {0}; int hp = 0;
   for (int i = 0; i < count; i++) {
@@ -2447,7 +2524,10 @@ static void draw_lissajous_cell(skope_t *s, const trace_t *t,
     float cl = cell.x, cr2 = cell.x+cell.width;
     float ct = cell.y, cb  = cell.y+cell.height;
     if (cur.x<cl||cur.x>cr2||cur.y<ct||cur.y>cb) { hp=0; continue; }
-    if (hp) DrawLineEx(prev, cur, lw, col);
+    if (hp) {
+      DrawLineEx(prev, cur, lw * 2.4f, color_alpha(col, alpha * 0.22f));
+      DrawLineEx(prev, cur, lw, col);
+    }
     prev = cur; hp = 1;
   }
 
@@ -2558,17 +2638,20 @@ static void skope_draw_grid_layout(skope_t *s, const trace_t *t, Rectangle plot,
       draw_lissajous_cell(s, t, cell, p, alpha, rot);
     }
 
-    // Name and scale in corner
+    // Name and scale in corner (omit scale if cell is too narrow)
     int fh = g_hd_cell_h;
     Color lcol = color_alpha(kPairColor[p], alpha);
     int row0_y = (int)(cell.y + 2);
     const char *pname = skope_pair_name(s, p);
     tek_text(pname, (int)(cell.x + 2), row0_y, fh, lcol);
-    
+
     char scale_str[32];
     snprintf(scale_str, sizeof(scale_str), "%.2f/D", vpd);
     int vw = tek_measure(scale_str);
-    tek_text(scale_str, (int)(cell.x + cell.width - vw - 2), row0_y, fh, color_alpha(TH(s, p31_mid), alpha));
+    if (tek_measure(pname) + vw + g_hd_cell_w + 4 <= (int)cell.width) {
+      tek_text(scale_str, (int)(cell.x + cell.width - vw - 2), row0_y, fh,
+               color_alpha(TH(s, p31_mid), alpha));
+    }
 
     col++;
     if (col >= cols) { col = 0; row++; }
@@ -2588,6 +2671,24 @@ static const char *view_name(view_mode_t v) {
   }
 }
 
+static void skope_hud_layout(const skope_t *s, int sw, int sh,
+                             int *out_hud_h, int *out_show_row2, int *out_btn_hints) {
+  (void)sw;
+  int gap = 3;
+  int compact_h = (sh < (int)(440.0f * s->dpi_y));
+  int medium_h  = (sh < (int)(560.0f * s->dpi_y));
+  int show_row2 = !compact_h;
+  int btn_hints = !compact_h && !medium_h;
+  int btn_row_h = btn_hints ? (g_hd_cell_h * 2 + 6) : (g_hd_cell_h + 6);
+  int status_rows = show_row2 ? 2 : 1;
+  int h = s->show_hud
+    ? (g_hd_cell_h + gap) * status_rows + btn_row_h + gap * (status_rows + 1) + 2
+    : 0;
+  if (out_hud_h)     *out_hud_h = h;
+  if (out_show_row2) *out_show_row2 = show_row2;
+  if (out_btn_hints) *out_btn_hints = btn_hints;
+}
+
 static void skope_draw(skope_t *s) {
   int sw = GetScreenWidth(), sh = GetScreenHeight();
   g_text_mode = s->text_mode;   // sync once per frame for tek_text/tek_measure
@@ -2604,19 +2705,14 @@ static void skope_draw(skope_t *s) {
   //   │  └────────────────────────────────────────────────────┘ │
   //   └────────────────────────────────────────────────────────┘
   //
-  // Bezel padding (scales with DPI)
+  // Bezel padding (scales with DPI, tightens on compact windows)
   // -------------------------------------------------------------------------
 
-  float bpad_x = 22.0f * s->dpi_x;   // left/right bezel width
-  float bpad_t  = 48.0f * s->dpi_y;  // top bezel (title + buffer overview)
-  float bpad_b  =  8.0f * s->dpi_y;  // bottom bezel (below HUD)
-  // HUD height: 2 status rows + button row + gaps
-  // g_hd_cell_h is available after InitWindow(), so this is safe.
-  int gap3 = 3;
-  int btn_row_h = g_hd_cell_h * 2 + 6;  // label + key hint with padding
-  int hud_h = s->show_hud
-    ? (g_hd_cell_h + gap3) * 2 + btn_row_h + gap3 * 3 + 2
-    : 0;
+  float bpad_x = (sw < (int)(680.0f * s->dpi_x) ? 12.0f : 22.0f) * s->dpi_x;
+  float bpad_t = (sh < (int)(440.0f * s->dpi_y) ? 38.0f : 48.0f) * s->dpi_y;
+  float bpad_b = (sh < (int)(440.0f * s->dpi_y) ?  4.0f :  8.0f) * s->dpi_y;
+  int hud_h = 0;
+  skope_hud_layout(s, sw, sh, &hud_h, NULL, NULL);
 
   // CRT rectangle (inside bezel, above HUD)
   Rectangle crt = {
@@ -2631,59 +2727,84 @@ static void skope_draw(skope_t *s) {
   // -------------------------------------------------------------------------
   ClearBackground(TH(s, bezel));
 
-  // Brand name in the top-left of the bezel — "octetta · skope"
-  // Centre of the bezel title row holds source/rate status.
+  // Brand name in the top-left of the bezel — "octetta · skope" (compact: "skope")
+  // Centre of the bezel title row holds source/rate status if space permits.
   // Right side holds mode + armed/hold indicators.
   {
     int bx0 = (int)bpad_x;
     int by0 = (int)((bpad_t - g_hd_cell_h) / 2);  // vertically centred in bezel strip
     if (by0 < 1) by0 = 1;
+    int compact_w = (sw < (int)(640.0f * s->dpi_x));
+    int tiny_w    = (sw < (int)(520.0f * s->dpi_x));
 
     // Left: brand
-    tek_text("octetta", bx0, by0, g_hd_cell_h, TH(s, p31_mid));
-    int tw = tek_measure("octetta");
-    DrawCircle(bx0 + tw + g_hd_cell_w, by0 + g_hd_cell_h / 2,
-               2.0f * s->dpi_x, TH(s, p31_dim));
-    tek_text("skope", bx0 + tw + g_hd_cell_w * 2, by0, g_hd_cell_h,
-             (Color){TH(s,p31_dim).r, TH(s,p31_dim).g, TH(s,p31_dim).b, 160});
+    int left_end = bx0;
+    if (tiny_w) {
+      tek_text("skope", bx0, by0, g_hd_cell_h, TH(s, p31_mid));
+      left_end = bx0 + tek_measure("skope");
+    } else {
+      tek_text("octetta", bx0, by0, g_hd_cell_h, TH(s, p31_mid));
+      int tw = tek_measure("octetta");
+      DrawCircle(bx0 + tw + g_hd_cell_w, by0 + g_hd_cell_h / 2,
+                 2.0f * s->dpi_x, TH(s, p31_dim));
+      tek_text("skope", bx0 + tw + g_hd_cell_w * 2, by0, g_hd_cell_h,
+               (Color){TH(s,p31_dim).r, TH(s,p31_dim).g, TH(s,p31_dim).b, 160});
+      left_end = bx0 + tw + g_hd_cell_w * 2 + tek_measure("skope");
+    }
 
-    // Centre: source name + sample rate (only when connected)
+    // Right: armed/hold status (+ theme indicator when wide enough)
+    char right[48] = "";
+    const char *theme_lbl = compact_w ? "" : (s->dark_mode ? "DARK" : "LITE");
+    if (s->trig_mode == TRIG_SINGLE) {
+      if (theme_lbl[0])
+        snprintf(right, sizeof(right), "%s  %s", s->armed ? "ARMED" : "HELD", theme_lbl);
+      else
+        snprintf(right, sizeof(right), "%s", s->armed ? "ARMED" : "HELD");
+    } else if (s->paused) {
+      if (theme_lbl[0])
+        snprintf(right, sizeof(right), "HOLD  %s", theme_lbl);
+      else
+        snprintf(right, sizeof(right), "HOLD");
+    } else if (theme_lbl[0]) {
+      snprintf(right, sizeof(right), "%s", theme_lbl);
+    }
+    int rw = right[0] ? tek_measure(right) : 0;
+    int right_x = (int)((float)sw - bpad_x - rw);
+    if (right[0]) {
+      Color rc = (!s->armed && s->trig_mode == TRIG_SINGLE) || s->paused
+        ? TH(s, amber) : TH(s, p31_dim);
+      tek_text(right, right_x, by0, g_hd_cell_h, rc);
+    }
+
+    // Centre: source name + sample rate (only when connected and non-overlapping)
     if (s->connected) {
       const skope_source_t *psrc = skope_primary_source(s);
       uint32_t rate = psrc->reader.header ? psrc->reader.header->sample_rate : 0;
-      char centre[64];
+      char c_full[64], c_short[32];
       if (s->num_sources > 1) {
         int conn_cnt = 0;
         for (int i = 0; i < s->num_sources; i++) if (s->sources[i].connected) conn_cnt++;
-        snprintf(centre, sizeof(centre), "%d/%d SRCS  %uHz",
-                 conn_cnt, s->num_sources, rate);
+        snprintf(c_full,  sizeof(c_full),  "%d/%d SRCS  %uHz", conn_cnt, s->num_sources, rate);
+        snprintf(c_short, sizeof(c_short), "%dSRC %uHz", conn_cnt, rate);
       } else {
-        snprintf(centre, sizeof(centre), "%.20s  %uHz",
-                 psrc->reader.name, rate);
+        snprintf(c_full,  sizeof(c_full),  "%.20s  %uHz", psrc->reader.name, rate);
+        snprintf(c_short, sizeof(c_short), "%uHz", rate);
       }
-      int cw = tek_measure(centre);
-      tek_text(centre, sw / 2 - cw / 2, by0, g_hd_cell_h, TH(s, p31_dim));
+      const char *c_pick = NULL;
+      int cw_full = tek_measure(c_full);
+      int cw_short = tek_measure(c_short);
+      int avail_c = right_x - left_end - g_hd_cell_w * 4;
+      if (cw_full <= avail_c && !compact_w) c_pick = c_full;
+      else if (cw_short <= avail_c)        c_pick = c_short;
+      if (c_pick) {
+        int cw = tek_measure(c_pick);
+        int cx = sw / 2 - cw / 2;
+        if (cx < left_end + g_hd_cell_w * 2) cx = left_end + g_hd_cell_w * 2;
+        if (cx + cw + g_hd_cell_w * 2 <= right_x) {
+          tek_text(c_pick, cx, by0, g_hd_cell_h, TH(s, p31_dim));
+        }
+      }
     }
-
-    // Right: theme indicator, then armed/hold status
-    // Build right-side string: "DARK  SGL HELD" or "LITE  HOLD" etc.
-    char right[48] = "";
-    if (s->trig_mode == TRIG_SINGLE) {
-      snprintf(right, sizeof(right), "%s  %s",
-               s->armed ? "ARMED" : "HELD",
-               s->dark_mode ? "DARK" : "LITE");
-    } else if (s->paused) {
-      snprintf(right, sizeof(right), "HOLD  %s",
-               s->dark_mode ? "DARK" : "LITE");
-    } else {
-      snprintf(right, sizeof(right), "%s",
-               s->dark_mode ? "DARK" : "LITE");
-    }
-    int rw = tek_measure(right);
-    // Colour: amber if HELD or HOLD, else dim
-    Color rc = (!s->armed && s->trig_mode == TRIG_SINGLE) || s->paused
-      ? TH(s, amber) : TH(s, p31_dim);
-    tek_text(right, (int)((float)sw - bpad_x - rw), by0, g_hd_cell_h, rc);
   }
 
   skope_draw_buffer_overview(s, (Rectangle){
@@ -2793,23 +2914,25 @@ static void skope_draw(skope_t *s) {
   }
 
   // -------------------------------------------------------------------------
-  // On-CRT readout — time/div only, bottom-right corner.
-  // Sample rate and armed/hold status moved to the bezel title bar.
+  // On-CRT readout — time/div bottom-right, progressive stats bottom-left
   // -------------------------------------------------------------------------
   if (s->connected) {
     int margin = g_hd_cell_w;
     char tdiv[24];
+    int tight_crt = (crt.width < 340.0f * s->dpi_x);
     if (s->time_per_div_s >= 0.001f)
-      snprintf(tdiv, sizeof(tdiv), "%.3Gms/DIV", s->time_per_div_s * 1000.f);
+      snprintf(tdiv, sizeof(tdiv), tight_crt ? "%.3Gms/D" : "%.3Gms/DIV",
+               s->time_per_div_s * 1000.f);
     else
-      snprintf(tdiv, sizeof(tdiv), "%.0Fus/DIV", s->time_per_div_s * 1e6f);
+      snprintf(tdiv, sizeof(tdiv), tight_crt ? "%.0Fus/D" : "%.0Fus/DIV",
+               s->time_per_div_s * 1e6f);
     int tw = tek_measure(tdiv);
     tek_text(tdiv,
              (int)(crt.x + crt.width  - tw - margin),
              (int)(crt.y + crt.height - g_hd_cell_h - margin),
              g_hd_cell_h, TH(s, p31_mid));
 
-    // Live measurements on selected pair (bottom-left of CRT)
+    // Live measurements on selected pair (bottom-left of CRT, adaptive verbosity)
     if (s->show_meas && s->history_head >= 0) {
       trace_t *ct = &s->history[s->history_head];
       const skope_source_t *psrc = skope_primary_source(s);
@@ -2827,17 +2950,32 @@ static void skope_draw(skope_t *s) {
       skope_compute_pair_stats(ct->samples, start, count, s->selected_pair,
                                s->pairs[s->selected_pair].ac_coupled,
                                rate, &vpp, &rms, &dc, &f0);
-      char meas[96];
+      char m_full[96], m_med[64], m_short[40], m_min[24];
       if (f0 >= 10.0f) {
-        snprintf(meas, sizeof(meas), "Vpp:%.3f RMS:%.3f DC:%+.3f f0:%.1fHz",
-                 vpp, rms, dc, f0);
+        snprintf(m_full,  sizeof(m_full),  "Vpp:%.3f RMS:%.3f DC:%+.3f f0:%.1fHz", vpp, rms, dc, f0);
+        snprintf(m_med,   sizeof(m_med),   "Vpp:%.2f RMS:%.2f f0:%.0fHz", vpp, rms, f0);
+        snprintf(m_short, sizeof(m_short), "Vpp:%.2f f0:%.0fHz", vpp, f0);
       } else {
-        snprintf(meas, sizeof(meas), "Vpp:%.3f RMS:%.3f DC:%+.3f f0:--",
-                 vpp, rms, dc);
+        snprintf(m_full,  sizeof(m_full),  "Vpp:%.3f RMS:%.3f DC:%+.3f f0:--", vpp, rms, dc);
+        snprintf(m_med,   sizeof(m_med),   "Vpp:%.2f RMS:%.2f f0:--", vpp, rms);
+        snprintf(m_short, sizeof(m_short), "Vpp:%.2f", vpp);
       }
-      tek_text(meas, (int)(crt.x + margin),
-               (int)(crt.y + crt.height - g_hd_cell_h - margin),
-               g_hd_cell_h, TH(s, p31_mid));
+      snprintf(m_min, sizeof(m_min), "Vpp:%.2f", vpp);
+
+      int avail_meas = (int)crt.width - tw - margin * 2 - g_hd_cell_w * 2;
+      const char *tiers[] = { m_full, m_med, m_short, m_min };
+      const char *chosen = NULL;
+      for (int ti = 0; ti < 4; ti++) {
+        if (tek_measure(tiers[ti]) <= avail_meas) {
+          chosen = tiers[ti];
+          break;
+        }
+      }
+      if (chosen) {
+        tek_text(chosen, (int)(crt.x + margin),
+                 (int)(crt.y + crt.height - g_hd_cell_h - margin),
+                 g_hd_cell_h, TH(s, p31_mid));
+      }
     }
 
     // Interactive time & voltage cursors
@@ -2857,17 +2995,20 @@ static void skope_draw(skope_t *s) {
       float df_hz = (dt_s > 1e-6f) ? (1.0f / dt_s) : 0.0f;
       float dv = fabsf(s->cur_y[1] - s->cur_y[0]) *
                  (s->pairs[s->selected_pair].volts_per_div * 8.0f);
-      char cbuf[80];
+      char c_full[80], c_short[48];
       if (dt_s >= 0.001f) {
-        snprintf(cbuf, sizeof(cbuf), "dt:%.2fms (%.1fHz) dV:%.3f",
-                 dt_s * 1000.0f, df_hz, dv);
+        snprintf(c_full,  sizeof(c_full),  "dt:%.2fms (%.1fHz) dV:%.3f", dt_s * 1000.0f, df_hz, dv);
+        snprintf(c_short, sizeof(c_short), "dt:%.2fms dV:%.2f", dt_s * 1000.0f, dv);
       } else {
-        snprintf(cbuf, sizeof(cbuf), "dt:%.0fus (%.1fHz) dV:%.3f",
-                 dt_s * 1e6f, df_hz, dv);
+        snprintf(c_full,  sizeof(c_full),  "dt:%.0fus (%.1fHz) dV:%.3f", dt_s * 1e6f, df_hz, dv);
+        snprintf(c_short, sizeof(c_short), "dt:%.0fus dV:%.2f", dt_s * 1e6f, dv);
       }
+      const char *cbuf = (tek_measure(c_full) <= (int)crt.width - margin * 2) ? c_full : c_short;
       int cw = tek_measure(cbuf);
-      tek_text(cbuf, (int)(crt.x + crt.width - cw - margin),
-               (int)(crt.y + margin), g_hd_cell_h, cur_col);
+      if (cw <= (int)crt.width - margin * 2) {
+        tek_text(cbuf, (int)(crt.x + crt.width - cw - margin),
+                 (int)(crt.y + margin), g_hd_cell_h, cur_col);
+      }
     }
   }
 
@@ -2930,10 +3071,14 @@ static void skope_draw_buffer_overview(skope_t *s, Rectangle r) {
 
 static void skope_draw_hud(skope_t *s, float hud_y, float hud_h) {
   int sw  = GetScreenWidth();
+  int sh  = GetScreenHeight();
   int fh  = g_hd_cell_h;   // one text row height (fixed, no dpi guessing)
   int fw  = g_hd_cell_w;
-  int pad = fw * 2;         // 2-character left/right padding
+  int pad = (sw < (int)(680.0f * s->dpi_x)) ? fw : fw * 2;
   int gap = 3;              // pixel gap between rows
+
+  int show_row2 = 1, want_btn_hints = 1;
+  skope_hud_layout(s, sw, sh, NULL, &show_row2, &want_btn_hints);
 
   // -------------------------------------------------------------------------
   // Panel background + separator
@@ -2945,38 +3090,16 @@ static void skope_draw_hud(skope_t *s, float hud_y, float hud_h) {
   int y = (int)hud_y + gap;
 
   // -------------------------------------------------------------------------
-  // Row 1: source status  (left)  +  pair chips  (right)
+  // Row 1: pair chips (right) + adaptive source status (left)
   // -------------------------------------------------------------------------
   {
-    // Source line
-    const skope_source_t *psrc = skope_primary_source(s);
-    if (s->connected && psrc->reader.header) {
-      uint32_t rate = psrc->reader.header->sample_rate;
-      uint32_t cap  = psrc->reader.header->capacity_frames;
-      uint64_t wf   = shm_load64(&psrc->reader.header->write_frame);
-      char l1[128];
-      if (s->status_text[0]) {
-        snprintf(l1, sizeof(l1), "MSG: %s", s->status_text);
-      } else if (s->num_sources > 1) {
-        snprintf(l1, sizeof(l1), "SRCS:%.24s %uHz", s->name, rate);
-      } else {
-        snprintf(l1, sizeof(l1), "SRC:%.12s %uHz BUF%.1fs FRM%" PRIu64,
-                 psrc->reader.name, rate,
-                 (double)cap / (rate ? rate : 1), wf);
-      }
-      tek_text(l1, pad, y, fh, TH(s, p31_mid));
-    } else {
-      char l1[80];
-      snprintf(l1, sizeof(l1), "SRC:%.24s  DISCONNECTED", s->name);
-      tek_text(l1, pad, y, fh, TH(s, amber_dim));
-    }
-
-    // Pair chips — right-aligned on the same row
+    // Pair chips — right-aligned on the same row; track leftmost X
     int chip_x = sw - pad;
+    int chip_pad = (sw < (int)(540.0f * s->dpi_x)) ? (fw / 2) : fw;
     for (int p = SKOPE_NUM_PAIRS - 1; p >= 0; p--) {
       const char *pname = skope_pair_name(s, p);
       int label_w = tek_measure(pname);
-      int cw = label_w + fw * 2;   // 1-char padding each side
+      int cw = label_w + chip_pad * 2;
       chip_x -= cw + 2;
 
       Color lc = s->pairs[p].enabled
@@ -2992,21 +3115,67 @@ static void skope_draw_hud(skope_t *s, float hud_y, float hud_h) {
       DrawRectangleLinesEx(
         (Rectangle){(float)chip_x,(float)y,(float)cw,(float)(fh+2)},
         bthick, border);
-      // Disabled chips are dim; selected gets a tiny selection dot above
-      tek_text(pname, chip_x + fw, y + 1, fh, lc);
+      tek_text(pname, chip_x + chip_pad, y + 1, fh, lc);
 
       if (!s->pairs[p].enabled) {
         DrawLine(chip_x + 1, y + fh/2, chip_x + cw - 2, y + fh/2,
                  (Color){lc.r, lc.g, lc.b, 80});
       }
     }
+
+    int avail_l1 = chip_x - pad - fw * 2;
+    const skope_source_t *psrc = skope_primary_source(s);
+    if (s->connected && psrc->reader.header) {
+      uint32_t rate = psrc->reader.header->sample_rate;
+      uint32_t cap  = psrc->reader.header->capacity_frames;
+      uint64_t wf   = shm_load64(&psrc->reader.header->write_frame);
+      char l_full[128], l_med[80], l_short[48], l_min[24];
+      if (s->status_text[0]) {
+        snprintf(l_full,  sizeof(l_full),  "MSG: %s", s->status_text);
+        snprintf(l_med,   sizeof(l_med),   "%s",      s->status_text);
+        snprintf(l_short, sizeof(l_short), "%.16s",   s->status_text);
+        snprintf(l_min,   sizeof(l_min),   "%.8s",    s->status_text);
+      } else if (s->num_sources > 1) {
+        snprintf(l_full,  sizeof(l_full),  "SRCS:%.24s %uHz", s->name, rate);
+        snprintf(l_med,   sizeof(l_med),   "SRCS:%.12s %uHz", s->name, rate);
+        snprintf(l_short, sizeof(l_short), "%dSRC %uHz", s->num_sources, rate);
+        snprintf(l_min,   sizeof(l_min),   "%uHz", rate);
+      } else {
+        snprintf(l_full,  sizeof(l_full),  "SRC:%.12s %uHz BUF%.1fs FRM%" PRIu64,
+                 psrc->reader.name, rate,
+                 (double)cap / (rate ? rate : 1), wf);
+        snprintf(l_med,   sizeof(l_med),   "%.12s %uHz BUF%.1fs",
+                 psrc->reader.name, rate, (double)cap / (rate ? rate : 1));
+        snprintf(l_short, sizeof(l_short), "%.10s %uHz", psrc->reader.name, rate);
+        snprintf(l_min,   sizeof(l_min),   "%uHz", rate);
+      }
+      const char *tiers[] = { l_full, l_med, l_short, l_min };
+      for (int ti = 0; ti < 4; ti++) {
+        if (tek_measure(tiers[ti]) <= avail_l1) {
+          tek_text(tiers[ti], pad, y, fh, TH(s, p31_mid));
+          break;
+        }
+      }
+    } else {
+      char l_full[80], l_med[48], l_min[16];
+      snprintf(l_full, sizeof(l_full), "SRC:%.24s  DISCONNECTED", s->name);
+      snprintf(l_med,  sizeof(l_med),  "%.14s OFFLINE", s->name);
+      snprintf(l_min,  sizeof(l_min),  "OFFLINE");
+      const char *tiers[] = { l_full, l_med, l_min };
+      for (int ti = 0; ti < 3; ti++) {
+        if (tek_measure(tiers[ti]) <= avail_l1) {
+          tek_text(tiers[ti], pad, y, fh, TH(s, amber_dim));
+          break;
+        }
+      }
+    }
   }
   y += fh + gap + 2;
 
   // -------------------------------------------------------------------------
-  // Row 2: trigger + view status
+  // Row 2: trigger + view status (progressive compaction; omitted on compact height)
   // -------------------------------------------------------------------------
-  {
+  if (show_row2) {
     const char *tmode = s->trig_mode == TRIG_AUTO   ? "AUTO"
                       : s->trig_mode == TRIG_NORMAL ? "NORM"
                       : s->trig_mode == TRIG_SINGLE ? "SNGL"
@@ -3018,48 +3187,76 @@ static void skope_draw_hud(skope_t *s, float hud_y, float hud_h) {
     else
       snprintf(tdiv, sizeof(tdiv), "%.0Fus/D", s->time_per_div_s * 1e6f);
 
-    char l2[160];
-    snprintf(l2, sizeof(l2),
-             "TRIG:%s%s(%s) SRC:%s LVL:%+.2f  "
-             "%s T:%s  SEL:[%s]  %s",
+    char r2_full[160], r2_med[112], r2_short[80], r2_min[48];
+    snprintf(r2_full, sizeof(r2_full),
+             "TRIG:%s%s(%s) SRC:%s LVL:%+.2f  %s T:%s  SEL:[%s]  %s",
              tmode, tedge, s->trig_independent ? "IND" : "LNK",
              skope_pair_name(s, s->trig_pair), s->trig_level,
              view_name(s->view_mode), tdiv,
              skope_pair_name(s, s->selected_pair),
              s->persistence ? "PRST:ON" : "PRST:OFF");
-    tek_text(l2, pad, y, fh, TH(s, p31_dim));
+    snprintf(r2_med, sizeof(r2_med),
+             "TRG:%s%s %s %+.2f  %s %s  [%s]",
+             tmode, tedge, skope_pair_name(s, s->trig_pair), s->trig_level,
+             view_name(s->view_mode), tdiv,
+             skope_pair_name(s, s->selected_pair));
+    snprintf(r2_short, sizeof(r2_short),
+             "%s%s %s %+.2f  %s %s",
+             tmode, tedge, skope_pair_name(s, s->trig_pair), s->trig_level,
+             view_name(s->view_mode), tdiv);
+    snprintf(r2_min, sizeof(r2_min),
+             "%s%s %s  %s",
+             tmode, tedge, skope_pair_name(s, s->trig_pair), tdiv);
+
+    int avail_r2 = sw - pad * 2;
+    const char *tiers[] = { r2_full, r2_med, r2_short, r2_min };
+    for (int ti = 0; ti < 4; ti++) {
+      if (tek_measure(tiers[ti]) <= avail_r2) {
+        tek_text(tiers[ti], pad, y, fh, TH(s, p31_dim));
+        break;
+      }
+    }
+    y += fh + gap + 4;
   }
-  y += fh + gap + 4;
 
   // -------------------------------------------------------------------------
-  // Row 3: softkey buttons — sized to fit remaining HUD space exactly
+  // Row 3: softkey buttons — sized to fit remaining HUD space cleanly
   // -------------------------------------------------------------------------
-  typedef struct { const char *label; const char *key; int active; } sk_t;
+  typedef struct { const char *label; const char *short_label; const char *key; int active; } sk_t;
   const char *tmode_str = s->trig_mode == TRIG_AUTO   ? "AUTO"
                         : s->trig_mode == TRIG_NORMAL ? "NORM"
                         : s->trig_mode == TRIG_SINGLE ? "SNGL"
                         : "EVNT";
+  const char *tmode_short = s->trig_mode == TRIG_AUTO   ? "AUT"
+                          : s->trig_mode == TRIG_NORMAL ? "NRM"
+                          : s->trig_mode == TRIG_SINGLE ? "SGL"
+                          : "EVN";
   const char *view_str  = s->pairs[s->selected_pair].viz_mode == VIZ_TIME ? "TIME"
                         : s->pairs[s->selected_pair].viz_mode == VIZ_XY ? "X-Y"
                         : s->pairs[s->selected_pair].viz_mode == VIZ_XY_ROT ? "X-Y*"
                         : "FFT";
+  const char *view_short = s->pairs[s->selected_pair].viz_mode == VIZ_TIME ? "TIM"
+                         : s->pairs[s->selected_pair].viz_mode == VIZ_XY ? "XY"
+                         : s->pairs[s->selected_pair].viz_mode == VIZ_XY_ROT ? "XY*"
+                         : "FFT";
+  const char *txt_lbl   = text_mode_name(s->text_mode);
 
   sk_t keys[] = {
-    { tmode_str,                              "T",   1               },
-    { s->trig_edge==EDGE_RISING ? "RISE":"FALL", "E", 1             },
-    { view_str,                               "V",   1               },
-    { s->persistence ? "PRST" : "PRST",       "P",   s->persistence  },
-    { s->paused ? "HOLD" : "RUN",             "SPC", s->paused       },
-    { s->show_grid ? "GRID" : "GRID",         "G",   s->show_grid    },
-    { s->dark_mode ? "DARK" : "LITE",         "L",   0               },
-    { text_mode_name(s->text_mode),            "K",   s->text_mode != TEXT_LCD },
-    { "RESET",                                "R",   0               },
-    { "HELP",                                 "/",   s->show_help    },
+    { tmode_str,                              tmode_short, "T",   1               },
+    { s->trig_edge==EDGE_RISING ? "RISE":"FALL", s->trig_edge==EDGE_RISING ? "RIS":"FAL", "E", 1 },
+    { view_str,                               view_short,  "V",   1               },
+    { "PRST",                                 "PRS",       "P",   s->persistence  },
+    { s->paused ? "HOLD" : "RUN",             s->paused ? "HLD" : "RUN", "SPC", s->paused },
+    { "GRID",                                 "GRD",       "G",   s->show_grid    },
+    { s->dark_mode ? "DARK" : "LITE",         s->dark_mode ? "DRK" : "LIT", "L", 0 },
+    { txt_lbl,                                txt_lbl,     "K",   s->text_mode != TEXT_LCD },
+    { "RESET",                                "RST",       "R",   0               },
+    { "HELP",                                 "?",         "/",   s->show_help    },
   };
   int nkeys = (int)(sizeof(keys)/sizeof(keys[0]));
 
   int btn_area_h = (int)hud_h - (y - (int)hud_y) - gap;
-  if (btn_area_h < fh + 6) btn_area_h = fh + 6;
+  if (btn_area_h < fh + 4) btn_area_h = fh + 4;
   int btn_h = btn_area_h;
   int btn_y = y;
   int total_w = sw - pad * 2;
@@ -3069,34 +3266,45 @@ static void skope_draw_hud(skope_t *s, float hud_y, float hud_h) {
   for (int i = 0; i < nkeys; i++) {
     Color outline = keys[i].active ? TH(s, btn_active) : TH(s, btn_outline);
     Color text_c  = keys[i].active ? TH(s, p31_bright) : TH(s, p31_mid);
+    int inner_w = btn_w - 2;
 
-    DrawRectangle(bx, btn_y, btn_w - 2, btn_h, TH(s, bezel_inner));
+    DrawRectangle(bx, btn_y, inner_w, btn_h, TH(s, bezel_inner));
     DrawRectangleLinesEx(
-      (Rectangle){(float)bx,(float)btn_y,(float)(btn_w-2),(float)btn_h},
+      (Rectangle){(float)bx,(float)btn_y,(float)inner_w,(float)btn_h},
       keys[i].active ? 1.5f : 1.0f, outline);
 
-    int lw = tek_measure(keys[i].label);
-    int label_x = bx + (btn_w - 2) / 2 - lw / 2;
+    const char *lbl = keys[i].label;
+    int lw = tek_measure(lbl);
+    if (lw > inner_w - 4) {
+      lbl = keys[i].short_label;
+      lw = tek_measure(lbl);
+      if (lw > inner_w - 2) {
+        lbl = keys[i].key;
+        lw = tek_measure(lbl);
+      }
+    }
+    int label_x = bx + inner_w / 2 - lw / 2;
 
-    int have_hint = (btn_h >= fh * 2 + 6);
+    int have_hint = want_btn_hints && (btn_h >= fh * 2 + 6) &&
+                    (tek_measure(keys[i].key) <= inner_w - 4);
     if (have_hint) {
       // Two rows: label in upper half, key hint in lower half
       int label_y = btn_y + (btn_h / 2 - fh) / 2;              // centered in top half
       int hint_y  = btn_y + btn_h / 2 + (btn_h / 2 - fh) / 2; // centered in bottom half
       if (label_y < btn_y + 2) label_y = btn_y + 2;
-      tek_text(keys[i].label, label_x, label_y, fh, text_c);
+      tek_text(lbl, label_x, label_y, fh, text_c);
       // Separator between label and hint
       DrawLine(bx + 2, btn_y + btn_h / 2,
                bx + btn_w - 4, btn_y + btn_h / 2,
                (Color){outline.r/3, outline.g/3, outline.b/3, 180});
       int hw = tek_measure(keys[i].key);
       Color hint_c = (Color){outline.r/2, outline.g/2, outline.b/2, 220};
-      tek_text(keys[i].key, bx + (btn_w-2)/2 - hw/2, hint_y, fh, hint_c);
+      tek_text(keys[i].key, bx + inner_w / 2 - hw / 2, hint_y, fh, hint_c);
     } else {
       // Single row: vertically center the label
       int label_y = btn_y + (btn_h - fh) / 2;
       if (label_y < btn_y) label_y = btn_y;
-      tek_text(keys[i].label, label_x, label_y, fh, text_c);
+      tek_text(lbl, label_x, label_y, fh, text_c);
     }
 
     bx += btn_w;
